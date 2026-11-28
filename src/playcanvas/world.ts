@@ -11,6 +11,14 @@ export interface WorldBoxCollider {
   maxZ: number;
 }
 
+export interface WorldBench {
+  x: number;
+  y: number;
+  z: number;
+  yawDeg: number; // facing direction: forward = (-sin(yaw), -cos(yaw))
+  seatHeight: number;
+}
+
 export interface StuntRamp {
   x: number;
   z: number;
@@ -69,8 +77,10 @@ export interface OpenWorldHandle {
   hdrEnv: HdrEnvironmentController;
   colliders: WorldBoxCollider[];
   ramps: StuntRamp[];
+  benches: WorldBench[];
   trafficAgents: TrafficAgent[];
   worldRadius: number;
+  riverWaterY: number;
   tashkentCenter: { x: number; z: number };
   registonCenter: { x: number; z: number };
   getTerrainHeight: (x: number, z: number) => number;
@@ -1645,6 +1655,94 @@ export function buildPlayCanvasOpenWorld(app: pc.Application, isMobile: boolean)
   root.addChild(registonForecourt);
 
   // ============================================================================
+  // 2B. CITY PARK BENCHES (Skamekalar — Start Plaza, Tashkent, Registon & Riverfront)
+  // ============================================================================
+  const benches: WorldBench[] = [];
+  const benchWoodMat = new pc.StandardMaterial();
+  benchWoodMat.diffuse.set(0.48, 0.29, 0.14);
+  benchWoodMat.useMetalness = true;
+  benchWoodMat.metalness = 0.04;
+  benchWoodMat.gloss = 0.36;
+  benchWoodMat.update();
+
+  const benchIronMat = new pc.StandardMaterial();
+  benchIronMat.diffuse.set(0.14, 0.16, 0.19);
+  benchIronMat.useMetalness = true;
+  benchIronMat.metalness = 0.72;
+  benchIronMat.gloss = 0.52;
+  benchIronMat.update();
+
+  const benchDefs: Array<{ x: number; z: number; yawDeg: number }> = [
+    // Right near Start Plaza / Shoreline Blvd so player sees people sitting right away!
+    { x: -10.4, z: 53.5, yawDeg: -90 },
+    { x: 10.4, z: 53.5, yawDeg: 90 },
+    { x: -10.4, z: 68.5, yawDeg: -90 },
+    // Tashkent TV Tower Central Plaza
+    { x: -13.5, z: 33.0, yawDeg: -72 },
+    { x: 13.5, z: 24.5, yawDeg: 108 },
+    // Registon Square Forecourt (facing Registon monument!)
+    { x: -105.0, z: -96.0, yawDeg: 0 },
+    { x: -135.0, z: -96.0, yawDeg: 0 },
+    // Riverfront Promenade (overlooking the flowing river!)
+    { x: 12.0, z: -102.0, yawDeg: 15 },
+    { x: 82.0, z: -112.0, yawDeg: -10 },
+    // Bay View Waterfront Promenade (overlooking Bay View Lake!)
+    { x: 162.5, z: 18.0, yawDeg: -90 },
+    { x: 162.5, z: -26.0, yawDeg: -90 },
+  ];
+
+  for (let i = 0; i < benchDefs.length; i++) {
+    const bd = benchDefs[i];
+    const by = 0.04;
+    const benchRoot = new pc.Entity(`ParkBench_${i}`);
+    benchRoot.setLocalPosition(bd.x, by, bd.z);
+    benchRoot.setLocalEulerAngles(0, bd.yawDeg, 0);
+
+    // Seat wooden slats (2.0m wide x 0.52m deep at y = 0.45m)
+    for (const sz of [-0.14, 0.0, 0.14]) {
+      const slat = new pc.Entity('SeatSlat');
+      slat.setLocalPosition(0, 0.45, sz);
+      slat.setLocalScale(1.96, 0.045, 0.11);
+      slat.addComponent('render', { type: 'box', material: benchWoodMat, castShadows: !isMobile, receiveShadows: true });
+      benchRoot.addChild(slat);
+    }
+
+    // Backrest wooden slats (on +Z side so seated person faces -Z forward!)
+    for (const [sy, sz] of [[0.67, 0.24], [0.82, 0.27]]) {
+      const back = new pc.Entity('BackSlat');
+      back.setLocalPosition(0, sy, sz);
+      back.setLocalEulerAngles(11, 0, 0);
+      back.setLocalScale(1.96, 0.10, 0.04);
+      back.addComponent('render', { type: 'box', material: benchWoodMat, castShadows: !isMobile, receiveShadows: true });
+      benchRoot.addChild(back);
+    }
+
+    // Cast-iron legs & armrests
+    for (const lx of [-0.82, 0.82]) {
+      const legFront = new pc.Entity('LegF');
+      legFront.setLocalPosition(lx, 0.22, -0.18);
+      legFront.setLocalScale(0.06, 0.44, 0.06);
+      legFront.addComponent('render', { type: 'box', material: benchIronMat, castShadows: false, receiveShadows: true });
+      benchRoot.addChild(legFront);
+
+      const legBack = new pc.Entity('LegB');
+      legBack.setLocalPosition(lx, 0.44, 0.22);
+      legBack.setLocalScale(0.06, 0.88, 0.06);
+      legBack.addComponent('render', { type: 'box', material: benchIronMat, castShadows: false, receiveShadows: true });
+      benchRoot.addChild(legBack);
+
+      const arm = new pc.Entity('Armrest');
+      arm.setLocalPosition(lx, 0.60, 0.02);
+      arm.setLocalScale(0.065, 0.045, 0.48);
+      arm.addComponent('render', { type: 'box', material: benchIronMat, castShadows: false, receiveShadows: true });
+      benchRoot.addChild(arm);
+    }
+
+    root.addChild(benchRoot);
+    benches.push({ x: bd.x, y: by, z: bd.z, yawDeg: bd.yawDeg, seatHeight: 0.47 });
+  }
+
+  // ============================================================================
   // 3. UPRIGHT ILLUMINATED ROADSIDE LANDMARK SIGNS
   //    • "ABDURAZOKHOV" right at the base/entrance of Tashkent TV Tower
   //    • "SAMARQAND 2027" right in front of Registon Square
@@ -2684,8 +2782,10 @@ export function buildPlayCanvasOpenWorld(app: pc.Application, isMobile: boolean)
     hdrEnv,
     colliders,
     ramps,
+    benches,
     trafficAgents,
     worldRadius: 245,
+    riverWaterY: WATER_SURFACE_Y,
     tashkentCenter: TASHKENT_CENTER,
     registonCenter: REGISTON_CENTER,
     getTerrainHeight,

@@ -1,13 +1,41 @@
 /**
- * Real-World Hybrid WebAudio Engine:
- * - Plays authentic recorded audio loops bundled in ./assets/audio/:
- *     • engine_real.ogg (real 5-cylinder car engine dynamically pitch-shifted by RPM)
- *     • river_real.ogg  (real flowing river water attenuated spatially near Stevens Creek & Bay View)
- *     • nature_birds.ogg (real outdoor birds & wind ambience)
- * - Seamlessly falls back to rich procedural WebAudio if a browser/WebView codec cannot decode OGG.
- * - Layers city traffic murmur, passing-car rush, nitro afterburner flames, tire drift screech,
- *   dual-tone horn, and visceral GTA melee combat impacts + human vocal reactions!
+ * Real-World Hybrid WebAudio Engine with Dedicated Custom Sound Folders (`sounds/`):
+ *
+ * Custom user audio folders (auto-synced to `public/sounds/manifest.json` by `tools/sync-models.mjs`):
+ *  - sounds/hit/               -> Punch / kick impact sound when hitting someone
+ *  - sounds/fall/              -> Body knockdown / falling to the ground sound
+ *  - sounds/npc_voice/         -> NPC voice / shout / angry reaction when hit or fighting back
+ *  - sounds/car_enter/         -> Entering a car (door / ignition) sound
+ *  - sounds/car_crash/         -> Car-to-car collision crash sound ONLY
+ *  - sounds/engine_malibu/     -> Malibu engine loop
+ *  - sounds/engine_gentra/     -> Gentra engine loop
+ *  - sounds/engine_cobalt/     -> Cobalt engine loop
+ *  - sounds/engine_other_cars/ -> Matiz, Damas & all other cars engine loop
+ *
+ * Every category seamlessly falls back to bundled real recordings / rich WebAudio synthesis
+ * whenever its folder is empty, and automatically switches to the user's audio files the moment
+ * any .mp3 / .wav / .ogg / .m4a file is placed in that folder!
  */
+export type EngineSoundProfile = 'malibu' | 'gentra' | 'cobalt' | 'other';
+
+export type CustomSfxCategory = 'hit' | 'fall' | 'npc_voice' | 'car_enter' | 'car_crash';
+
+interface SoundManifestEntry {
+  fileName: string;
+  url: string;
+}
+
+interface SoundsManifest {
+  version?: number;
+  categories?: Record<string, SoundManifestEntry[]>;
+}
+
+interface EngineBank {
+  src: AudioBufferSourceNode;
+  filter: BiquadFilterNode;
+  gain: GainNode;
+}
+
 export interface WorldAudioState {
   inCar: boolean;
   rpmNorm: number;
@@ -16,17 +44,34 @@ export interface WorldAudioState {
   nitroActive: boolean;
   waterProximity: number;   // 0..1 (1 = right next to river/lake)
   trafficProximity: number; // 0..1 (1 = right next to passing AI car)
+  engineProfile?: EngineSoundProfile;
 }
+
+const ENGINE_PROFILES: EngineSoundProfile[] = ['malibu', 'gentra', 'cobalt', 'other'];
+const ENGINE_FOLDER_MAP: Record<EngineSoundProfile, string> = {
+  malibu: 'engine_malibu',
+  gentra: 'engine_gentra',
+  cobalt: 'engine_cobalt',
+  other: 'engine_other_cars',
+};
+const SFX_CATEGORIES: CustomSfxCategory[] = ['hit', 'fall', 'npc_voice', 'car_enter', 'car_crash'];
 
 export class CarAudioEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
 
-  // Real recorded audio loops (loaded asynchronously after unlock)
-  private realEngineSrc: AudioBufferSourceNode | null = null;
-  private realEngineFilter: BiquadFilterNode | null = null;
-  private realEngineGain: GainNode | null = null;
-  private hasRealEngine = false;
+  // 4 dedicated real/custom engine banks (Malibu, Gentra, Cobalt, Other cars)
+  private engineBanks: Partial<Record<EngineSoundProfile, EngineBank>> = {};
+
+  // Custom SFX audio pools loaded from sounds/<category>/
+  private customSfx: Record<CustomSfxCategory, AudioBuffer[]> = {
+    hit: [],
+    fall: [],
+    npc_voice: [],
+    car_enter: [],
+    car_crash: [],
+  };
+  private lastSfxIdx: Partial<Record<CustomSfxCategory, number>> = {};
 
   private riverSrc: AudioBufferSourceNode | null = null;
   private riverGain: GainNode | null = null;
@@ -98,14 +143,14 @@ export class CarAudioEngine {
       }
       this.noiseBuffer = noiseBuf;
 
-      // 1. Procedural Engine Sub / Fallback (blends seamlessly beneath or replaces real engine)
+      // 1. Procedural Engine Sub / Fallback
       const filter = ctx.createBiquadFilter();
       filter.type = 'lowpass';
       filter.frequency.value = 240;
       filter.Q.value = 1.8;
 
       const engGain = ctx.createGain();
-      engGain.gain.value = 0.04;
+      engGain.gain.value = 0.0;
 
       const oscA = ctx.createOscillator();
       oscA.type = 'sawtooth';
@@ -192,7 +237,7 @@ export class CarAudioEngine {
       this.cityFilter = cFilt;
       this.cityGain = cGain;
 
-      // 5. Flowing River Fallback (muted automatically once real river_real.ogg loads)
+      // 5. Flowing River Fallback
       const rSrc = ctx.createBufferSource();
       rSrc.buffer = noiseBuf;
       rSrc.loop = true;
@@ -228,11 +273,45 @@ export class CarAudioEngine {
     }
   }
 
+  private async fetchSoundsManifest(): Promise<SoundsManifest | null> {
+    try {
+      const res = await fetch('./sounds/manifest.json', { cache: 'no-cache' });
+      if (!res.ok) return null;
+      return (await res.json()) as SoundsManifest;
+    } catch {
+      return null;
+    }
+  }
+
+  private mountEngineBank(buf: AudioBuffer | null, initCutoff: number): EngineBank | null {
+    if (!buf || !this.ctx || !this.masterGain) return null;
+    try {
+      const src = this.ctx.createBufferSource();
+      src.buffer = buf;
+      src.loop = true;
+      const filt = this.ctx.createBiquadFilter();
+      filt.type = 'lowpass';
+      filt.frequency.value = initCutoff;
+      const g = this.ctx.createGain();
+      g.gain.value = 0.0;
+      src.connect(filt);
+      filt.connect(g);
+      g.connect(this.masterGain);
+      src.start(0);
+      return { src, filter: filt, gain: g };
+    } catch {
+      return null;
+    }
+  }
+
   private async loadRealAudioSamples(): Promise<void> {
     if (this.realSamplesRequested || !this.ctx || !this.masterGain) return;
     this.realSamplesRequested = true;
 
-    const [engineBuf, riverBuf, natureBuf] = await Promise.all([
+    const [manifest, defaultSupercarBuf, defaultAmgBuf, fallbackEngBuf, riverBuf, natureBuf] = await Promise.all([
+      this.fetchSoundsManifest(),
+      this.decodeUrl('./assets/audio/engine_malibu_gentra.ogg'),
+      this.decodeUrl('./assets/audio/engine_other_cars.ogg'),
       this.decodeUrl('./assets/audio/engine_real.ogg'),
       this.decodeUrl('./assets/audio/river_real.ogg'),
       this.decodeUrl('./assets/audio/nature_birds.ogg'),
@@ -240,34 +319,40 @@ export class CarAudioEngine {
 
     if (!this.ctx || !this.masterGain) return;
 
-    // Real Recorded Car Engine Loop
-    if (engineBuf) {
-      try {
-        const src = this.ctx.createBufferSource();
-        src.buffer = engineBuf;
-        src.loop = true;
-        // Skip first 0.35s silence/fade and loop steady rumble core
-        if (engineBuf.duration > 3.2) {
-          src.loopStart = 0.45;
-          src.loopEnd = Math.min(engineBuf.duration - 0.35, 8.5);
+    const cats = manifest?.categories || {};
+
+    // Load custom per-car engine loops from sounds/engine_malibu/, engine_gentra/, engine_cobalt/, engine_other_cars/
+    await Promise.all(
+      ENGINE_PROFILES.map(async (profile) => {
+        const folder = ENGINE_FOLDER_MAP[profile];
+        const items = cats[folder] || [];
+        let customBuf: AudioBuffer | null = null;
+        for (const item of items) {
+          customBuf = await this.decodeUrl(item.url);
+          if (customBuf) break;
         }
-        const filt = this.ctx.createBiquadFilter();
-        filt.type = 'lowpass';
-        filt.frequency.value = 950;
-        const g = this.ctx.createGain();
-        g.gain.value = 0.14;
-        src.connect(filt);
-        filt.connect(g);
-        g.connect(this.masterGain);
-        src.start(0, src.loopStart || 0);
-        this.realEngineSrc = src;
-        this.realEngineFilter = filt;
-        this.realEngineGain = g;
-        this.hasRealEngine = true;
-      } catch {
-        this.hasRealEngine = false;
-      }
-    }
+        const defaultBuf =
+          profile === 'malibu' || profile === 'gentra'
+            ? defaultSupercarBuf || fallbackEngBuf
+            : defaultAmgBuf || fallbackEngBuf;
+        const chosen = customBuf || defaultBuf;
+        const initCutoff = profile === 'malibu' || profile === 'gentra' ? 1150 : 950;
+        const bank = this.mountEngineBank(chosen, initCutoff);
+        if (bank) {
+          this.engineBanks[profile] = bank;
+        }
+      })
+    );
+
+    // Load ALL custom one-shot SFX files placed in sounds/hit/, fall/, npc_voice/, car_enter/, car_crash/
+    await Promise.all(
+      SFX_CATEGORIES.map(async (cat) => {
+        const items = cats[cat] || [];
+        if (items.length === 0) return;
+        const decoded = await Promise.all(items.map((item) => this.decodeUrl(item.url)));
+        this.customSfx[cat] = decoded.filter((b): b is AudioBuffer => Boolean(b));
+      })
+    );
 
     // Real Recorded River Water Loop
     if (riverBuf) {
@@ -310,6 +395,35 @@ export class CarAudioEngine {
     }
   }
 
+  /** Plays a random custom audio file from `sounds/<category>/` if the user placed any there. */
+  private playCustomSfx(category: CustomSfxCategory, volume = 0.9, rateJitter = 0.04): boolean {
+    if (!this.ctx || !this.masterGain || this.muted) return false;
+    const pool = this.customSfx[category];
+    if (!pool || pool.length === 0) return false;
+
+    let idx = Math.floor(Math.random() * pool.length);
+    if (pool.length > 1 && idx === this.lastSfxIdx[category]) {
+      idx = (idx + 1) % pool.length;
+    }
+    this.lastSfxIdx[category] = idx;
+
+    try {
+      const src = this.ctx.createBufferSource();
+      src.buffer = pool[idx];
+      if (rateJitter > 0) {
+        src.playbackRate.value = 1 + (Math.random() * 2 - 1) * rateJitter;
+      }
+      const g = this.ctx.createGain();
+      g.gain.value = Math.max(0.05, Math.min(1.5, volume));
+      src.connect(g);
+      g.connect(this.masterGain);
+      src.start();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   public setMuted(muted: boolean): void {
     this.muted = muted;
     if (this.masterGain && this.ctx) {
@@ -325,37 +439,43 @@ export class CarAudioEngine {
     const waterProx = Math.max(0, Math.min(1, state.waterProximity));
     const trafficProx = Math.max(0, Math.min(1, state.trafficProximity));
 
-    // 1. Car Engine (Real Recorded Engine Loop + Sub Harmonic Support)
+    // 1. Per-model Engine Bank Crossfade (Malibu, Gentra, Cobalt, Other cars)
+    const activeProfile: EngineSoundProfile = state.engineProfile || 'other';
+    const activeBank = this.engineBanks[activeProfile];
+    const isSporty = activeProfile === 'malibu' || activeProfile === 'gentra';
+
     if (state.inCar) {
-      if (this.hasRealEngine && this.realEngineSrc && this.realEngineGain && this.realEngineFilter) {
-        const rate = 0.62 + rpm * 1.42 + (state.nitroActive ? 0.28 : 0);
-        this.realEngineSrc.playbackRate.setTargetAtTime(rate, now, 0.055);
-        this.realEngineFilter.frequency.setTargetAtTime(
-          650 + rpm * 2400 + thr * 950 + (state.nitroActive ? 900 : 0),
-          now,
-          0.06
-        );
-        this.realEngineGain.gain.setTargetAtTime(
-          0.18 + thr * 0.22 + rpm * 0.14 + (state.nitroActive ? 0.1 : 0),
-          now,
-          0.06
-        );
-        // Keep subtle low-end synth rumble underneath for punchy bass
-        const subHz = 44 + rpm * 115;
+      for (const p of ENGINE_PROFILES) {
+        const bank = this.engineBanks[p];
+        if (!bank) continue;
+        const isCurrent = p === activeProfile;
+        const pSporty = p === 'malibu' || p === 'gentra';
+        const rate = (pSporty ? 0.72 : 0.64) + rpm * (pSporty ? 1.38 : 1.24) + (state.nitroActive ? 0.28 : 0);
+        const cutoff =
+          (pSporty ? 820 : 640) + rpm * (pSporty ? 2900 : 2350) + thr * (pSporty ? 1100 : 920) + (state.nitroActive ? 900 : 0);
+        const vol = isCurrent ? 0.22 + thr * 0.24 + rpm * 0.16 + (state.nitroActive ? 0.10 : 0) : 0.0;
+        bank.src.playbackRate.setTargetAtTime(rate, now, 0.055);
+        bank.filter.frequency.setTargetAtTime(cutoff, now, 0.055);
+        bank.gain.gain.setTargetAtTime(vol, now, 0.065);
+      }
+
+      if (activeBank) {
+        const subHz = (isSporty ? 48 : 42) + rpm * (isSporty ? 128 : 108);
         this.engineOscA?.frequency.setTargetAtTime(subHz, now, 0.05);
         this.engineOscB?.frequency.setTargetAtTime(subHz * 2.0, now, 0.05);
         this.engineFilter?.frequency.setTargetAtTime(160 + rpm * 280, now, 0.06);
-        this.engineGain?.gain.setTargetAtTime(0.03 + thr * 0.035, now, 0.06);
+        this.engineGain?.gain.setTargetAtTime(0.025 + thr * 0.032, now, 0.06);
       } else {
-        const baseHz = 48 + rpm * 145 + (state.nitroActive ? 28 : 0);
+        const baseHz = (isSporty ? 54 : 46) + rpm * (isSporty ? 162 : 138) + (state.nitroActive ? 28 : 0);
         this.engineOscA?.frequency.setTargetAtTime(baseHz, now, 0.05);
         this.engineOscB?.frequency.setTargetAtTime(baseHz * 2.01, now, 0.05);
         this.engineFilter?.frequency.setTargetAtTime(220 + rpm * 960 + thr * 320, now, 0.05);
         this.engineGain?.gain.setTargetAtTime(0.08 + thr * 0.1 + rpm * 0.07, now, 0.06);
       }
     } else {
-      // Quiet parked engine when walking on foot
-      this.realEngineGain?.gain.setTargetAtTime(0.0, now, 0.12);
+      for (const p of ENGINE_PROFILES) {
+        this.engineBanks[p]?.gain.gain.setTargetAtTime(0.0, now, 0.12);
+      }
       this.engineGain?.gain.setTargetAtTime(0.0, now, 0.12);
     }
 
@@ -367,7 +487,7 @@ export class CarAudioEngine {
     this.nitroGain?.gain.setTargetAtTime(state.inCar && state.nitroActive ? 0.22 : 0, now, 0.06);
     this.nitroOsc?.frequency.setTargetAtTime(480 + rpm * 560, now, 0.06);
 
-    // 3. Spatial Flowing River Water Sound (Real Recording!)
+    // 3. Spatial Flowing River Water Sound
     const riverVol = waterProx * (state.inCar ? 0.24 : 0.44);
     if (this.hasRealRiver && this.riverGain) {
       this.riverGain.gain.setTargetAtTime(riverVol, now, 0.12);
@@ -375,12 +495,12 @@ export class CarAudioEngine {
       this.riverFallbackGain.gain.setTargetAtTime(riverVol * 0.35, now, 0.12);
     }
 
-    // 4. Outdoor Nature & Birds Ambience (louder on foot, softer inside cabin)
+    // 4. Outdoor Nature & Birds Ambience
     if (this.natureGain) {
       this.natureGain.gain.setTargetAtTime(state.inCar ? 0.09 : 0.24, now, 0.2);
     }
 
-    // 5. City Street Ambience + Passing Traffic Car Whoosh
+    // 5. City Street Ambience + Passing Traffic Rush
     const cityBase = state.inCar ? 0.032 : 0.055;
     const trafficBoost = trafficProx * 0.14;
     this.cityGain?.gain.setTargetAtTime(cityBase + trafficBoost, now, 0.08);
@@ -412,6 +532,63 @@ export class CarAudioEngine {
     }
   }
 
+  /** Entering a car (`sounds/car_enter/` if user provided audio, else realistic door close + ignition click!) */
+  public playCarEnter(): void {
+    this.unlock();
+    if (this.playCustomSfx('car_enter', 0.95, 0.02)) return;
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+
+    // 1. Solid car door shut thud
+    const thud = this.ctx.createOscillator();
+    thud.type = 'triangle';
+    thud.frequency.setValueAtTime(112, now);
+    thud.frequency.exponentialRampToValueAtTime(34, now + 0.14);
+    const tGain = this.ctx.createGain();
+    tGain.gain.setValueAtTime(0.52, now);
+    tGain.gain.exponentialRampToValueAtTime(0.001, now + 0.17);
+    thud.connect(tGain);
+    tGain.connect(this.masterGain);
+    thud.start(now);
+    thud.stop(now + 0.18);
+
+    // 2. Metallic latch click
+    if (this.noiseBuffer) {
+      const click = this.ctx.createBufferSource();
+      click.buffer = this.noiseBuffer;
+      const hp = this.ctx.createBiquadFilter();
+      hp.type = 'bandpass';
+      hp.frequency.setValueAtTime(1650, now);
+      hp.Q.value = 2.2;
+      const cGain = this.ctx.createGain();
+      cGain.gain.setValueAtTime(0.28, now);
+      cGain.gain.exponentialRampToValueAtTime(0.001, now + 0.06);
+      click.connect(hp);
+      hp.connect(cGain);
+      cGain.connect(this.masterGain);
+      click.start(now);
+      click.stop(now + 0.07);
+    }
+
+    // 3. Soft starter ignition turn-over purr
+    const ign = this.ctx.createOscillator();
+    ign.type = 'sawtooth';
+    ign.frequency.setValueAtTime(58, now + 0.14);
+    ign.frequency.exponentialRampToValueAtTime(118, now + 0.36);
+    const iFilt = this.ctx.createBiquadFilter();
+    iFilt.type = 'lowpass';
+    iFilt.frequency.value = 340;
+    const iGain = this.ctx.createGain();
+    iGain.gain.setValueAtTime(0.001, now + 0.14);
+    iGain.gain.linearRampToValueAtTime(0.18, now + 0.21);
+    iGain.gain.exponentialRampToValueAtTime(0.001, now + 0.42);
+    ign.connect(iFilt);
+    iFilt.connect(iGain);
+    iGain.connect(this.masterGain);
+    ign.start(now + 0.14);
+    ign.stop(now + 0.44);
+  }
+
   /** Fast air whoosh when swinging a punch */
   public playPunchSwing(): void {
     this.unlock();
@@ -436,13 +613,13 @@ export class CarAudioEngine {
     src.stop(now + 0.18);
   }
 
-  /** Realistic visceral punch impact (sub-bass body thud + crisp skin slap crack) */
+  /** Punch impact (`sounds/hit/` if user provided audio, else visceral punch thud + slap!) */
   public playPunchHit(): void {
     this.unlock();
+    if (this.playCustomSfx('hit', 1.0, 0.05)) return;
     if (!this.ctx || !this.masterGain || this.muted) return;
     const now = this.ctx.currentTime;
 
-    // 1. Deep punch body thud
     const osc = this.ctx.createOscillator();
     osc.type = 'triangle';
     osc.frequency.setValueAtTime(165, now);
@@ -455,7 +632,6 @@ export class CarAudioEngine {
     osc.start(now);
     osc.stop(now + 0.17);
 
-    // 2. Crisp impact slap burst
     if (this.noiseBuffer) {
       const slap = this.ctx.createBufferSource();
       slap.buffer = this.noiseBuffer;
@@ -474,6 +650,49 @@ export class CarAudioEngine {
     }
   }
 
+  /** Body falling to the ground (`sounds/fall/` if user provided audio, else heavy ground-fall thud!) */
+  public playNpcFall(): void {
+    this.unlock();
+    if (this.playCustomSfx('fall', 0.95, 0.04)) return;
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime + 0.05;
+
+    const osc = this.ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(98, now);
+    osc.frequency.exponentialRampToValueAtTime(28, now + 0.24);
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.68, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
+    osc.connect(g);
+    g.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + 0.30);
+
+    if (this.noiseBuffer) {
+      const n = this.ctx.createBufferSource();
+      n.buffer = this.noiseBuffer;
+      const lp = this.ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(480, now);
+      const ng = this.ctx.createGain();
+      ng.gain.setValueAtTime(0.45, now);
+      ng.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+      n.connect(lp);
+      lp.connect(ng);
+      ng.connect(this.masterGain);
+      n.start(now);
+      n.stop(now + 0.24);
+    }
+  }
+
+  /** NPC voice / shout / angry reaction (`sounds/npc_voice/` if user provided audio, else vocal grunt!) */
+  public playNpcVoice(pitchScale = 1.0): void {
+    this.unlock();
+    if (this.playCustomSfx('npc_voice', 1.0, 0.04)) return;
+    this.playHumanGrunt(pitchScale);
+  }
+
   /** Realistic formant-filtered human vocal reaction grunt/groan ("UGH! / AY!") */
   public playHumanGrunt(pitchScale = 1.0): void {
     this.unlock();
@@ -486,7 +705,6 @@ export class CarAudioEngine {
     src.frequency.setValueAtTime(baseF0 * 1.18, now);
     src.frequency.exponentialRampToValueAtTime(baseF0 * 0.72, now + 0.24);
 
-    // Dual vocal tract formants (F1 ~ 620Hz, F2 ~ 1180Hz -> realistic "UGH/AH")
     const f1 = this.ctx.createBiquadFilter();
     f1.type = 'bandpass';
     f1.frequency.setValueAtTime(640 * Math.sqrt(pitchScale), now);
@@ -512,14 +730,24 @@ export class CarAudioEngine {
     src.stop(now + 0.28);
   }
 
-  /** Realistic multi-layered car collision crash (metal crunch + chassis boom + metallic scrape/glass) */
+  /**
+   * Car-to-Car collision crash ONLY (`sounds/car_crash/` if user provided audio, else procedural crash!).
+   * Wall/building bumps call `playCarCrash()` instead so `sounds/car_crash/` ONLY plays on car collisions!
+   */
+  public playCarToCarCrash(intensity = 0.7): void {
+    this.unlock();
+    const mag = Math.max(0.35, Math.min(1.15, 0.55 + intensity * 0.6));
+    if (this.playCustomSfx('car_crash', mag, 0.04)) return;
+    this.playCarCrash(intensity);
+  }
+
+  /** Procedural obstacle/wall collision crash (metal crunch + chassis boom + glass) */
   public playCarCrash(intensity = 0.7): void {
     this.unlock();
     if (!this.ctx || !this.masterGain || this.muted) return;
     const now = this.ctx.currentTime;
     const mag = Math.max(0.2, Math.min(1.0, intensity));
 
-    // 1. Deep chassis impact boom
     const boom = this.ctx.createOscillator();
     boom.type = 'triangle';
     boom.frequency.setValueAtTime(118 + mag * 42, now);
@@ -532,7 +760,6 @@ export class CarAudioEngine {
     boom.start(now);
     boom.stop(now + 0.34);
 
-    // 2. Crumpling sheet-metal noise crunch
     if (this.noiseBuffer) {
       const crunch = this.ctx.createBufferSource();
       crunch.buffer = this.noiseBuffer;
@@ -550,7 +777,6 @@ export class CarAudioEngine {
       crunch.start(now);
       crunch.stop(now + 0.44);
 
-      // 3. Metallic scrape / headlight glass shatter sparkle on heavy hits
       if (mag > 0.42) {
         const glass = this.ctx.createBufferSource();
         glass.buffer = this.noiseBuffer;
@@ -570,9 +796,10 @@ export class CarAudioEngine {
     }
   }
 
-  /** Heavy martial-arts kick impact (deeper chest thud + wind snap) */
+  /** Heavy martial-arts kick impact (`sounds/hit/` if user provided audio, else deep chest thud) */
   public playKickHit(): void {
     this.unlock();
+    if (this.playCustomSfx('hit', 1.08, 0.06)) return;
     if (!this.ctx || !this.masterGain || this.muted) return;
     const now = this.ctx.currentTime;
     const osc = this.ctx.createOscillator();
@@ -602,46 +829,6 @@ export class CarAudioEngine {
       ng.connect(this.masterGain);
       n.start(now);
       n.stop(now + 0.13);
-    }
-  }
-
-  /** Crisp tactical firearm gunshot crack + punchy boom + outdoor tail */
-  public playGunshot(volume = 1.0): void {
-    this.unlock();
-    if (!this.ctx || !this.masterGain || this.muted) return;
-    const now = this.ctx.currentTime;
-    const vol = Math.max(0.08, Math.min(1.0, volume));
-
-    // Low muzzle blast thump
-    const osc = this.ctx.createOscillator();
-    osc.type = 'triangle';
-    osc.frequency.setValueAtTime(210, now);
-    osc.frequency.exponentialRampToValueAtTime(42, now + 0.09);
-    const og = this.ctx.createGain();
-    og.gain.setValueAtTime(0.65 * vol, now);
-    og.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
-    osc.connect(og);
-    og.connect(this.masterGain);
-    osc.start(now);
-    osc.stop(now + 0.12);
-
-    // Sharp supersonic crack & reverb tail
-    if (this.noiseBuffer) {
-      const src = this.ctx.createBufferSource();
-      src.buffer = this.noiseBuffer;
-      const bp = this.ctx.createBiquadFilter();
-      bp.type = 'bandpass';
-      bp.frequency.setValueAtTime(1950, now);
-      bp.frequency.exponentialRampToValueAtTime(420, now + 0.24);
-      bp.Q.value = 0.65;
-      const ng = this.ctx.createGain();
-      ng.gain.setValueAtTime(0.85 * vol, now);
-      ng.gain.exponentialRampToValueAtTime(0.001, now + 0.26);
-      src.connect(bp);
-      bp.connect(ng);
-      ng.connect(this.masterGain);
-      src.start(now);
-      src.stop(now + 0.28);
     }
   }
 
@@ -687,47 +874,11 @@ export class CarAudioEngine {
     osc.stop(now + 0.21);
   }
 
-  /** Gravelly low-formant Zombie snarl / scream! */
-  public playZombieGroan(pitch = 1.0, volume = 0.7): void {
-    this.unlock();
-    if (!this.ctx || !this.masterGain || this.muted) return;
-    const now = this.ctx.currentTime;
-    const osc = this.ctx.createOscillator();
-    osc.type = 'sawtooth';
-    const base = (72 + Math.random() * 18) * pitch;
-    osc.frequency.setValueAtTime(base * 1.25, now);
-    osc.frequency.linearRampToValueAtTime(base * 0.78, now + 0.48);
-
-    // Subtle raspy vibrato
-    const lfo = this.ctx.createOscillator();
-    lfo.frequency.value = 26;
-    const lfoGain = this.ctx.createGain();
-    lfoGain.gain.value = 9;
-    lfo.connect(lfoGain);
-    lfoGain.connect(osc.frequency);
-
-    const f1 = this.ctx.createBiquadFilter();
-    f1.type = 'bandpass';
-    f1.frequency.setValueAtTime(380 * pitch, now);
-    f1.Q.value = 3.8;
-
-    const g = this.ctx.createGain();
-    g.gain.setValueAtTime(0.001, now);
-    g.gain.linearRampToValueAtTime(0.38 * volume, now + 0.07);
-    g.gain.exponentialRampToValueAtTime(0.001, now + 0.52);
-
-    osc.connect(f1);
-    f1.connect(g);
-    g.connect(this.masterGain);
-    lfo.start(now);
-    osc.start(now);
-    lfo.stop(now + 0.54);
-    osc.stop(now + 0.54);
-  }
-
   public dispose(): void {
     try {
-      this.realEngineSrc?.stop();
+      for (const p of ENGINE_PROFILES) {
+        this.engineBanks[p]?.src.stop();
+      }
       this.riverSrc?.stop();
       this.natureSrc?.stop();
       this.engineOscA?.stop();

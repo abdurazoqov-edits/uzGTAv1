@@ -554,6 +554,9 @@ export class PlayableCharacter {
   private interactTimer = 0;
   private readonly interactDuration = 0.65;
 
+  private hitTimer = 0;
+  private readonly hitDuration = 0.44;
+
   constructor(app: pc.Application) {
     this.app = app;
     this.root = new pc.Entity('PlayableCharacterRoot');
@@ -696,6 +699,7 @@ export class PlayableCharacter {
             { key: 'kickRight', asset: findClip([/^kick_?right$/i, /right_?kick/i, /^kick$/i]), loop: false },
             { key: 'roll', asset: findClip([/^roll$/i, /dodge_?roll/i]), loop: false },
             { key: 'interact', asset: findClip([/^interact$/i, /^wave$/i, /^pickup$/i]), loop: false },
+            { key: 'hit', asset: findClip([/^hit_?recieve/i, /^hit_?receive/i, /^hit$/i, /damage/i]), loop: false },
           ];
 
           const validEntries = entries.filter((e) => Boolean(e.asset?.resource));
@@ -826,6 +830,15 @@ export class PlayableCharacter {
     }
   }
 
+  public triggerHitReceive(): void {
+    this.hitTimer = this.hitDuration;
+    this.punchTimer = 0;
+    this.kickTimer = 0;
+    if (this.usesEmbeddedAnim && this.animNames.hit) {
+      this.switchClip('hit', 1.15, true);
+    }
+  }
+
   private switchClip(clip: CharacterAnimKey, speed: number, forceRestart: boolean): void {
     if (!this.animComp || !this.animComp.baseLayer) return;
     const stateName = this.animNames[clip] || this.animNames.idle;
@@ -861,6 +874,7 @@ export class PlayableCharacter {
     if (this.kickTimer > 0) this.kickTimer = Math.max(0, this.kickTimer - dt);
     if (this.rollTimer > 0) this.rollTimer = Math.max(0, this.rollTimer - dt);
     if (this.interactTimer > 0) this.interactTimer = Math.max(0, this.interactTimer - dt);
+    if (this.hitTimer > 0) this.hitTimer = Math.max(0, this.hitTimer - dt);
 
     const moving = moveSpeed > 0.18;
     const speedFactor = Math.min(1.35, moveSpeed / (running ? 7.2 : 3.8));
@@ -897,6 +911,10 @@ export class PlayableCharacter {
           this.switchClip(pClip, 1.2, false);
           return;
         }
+      }
+      if (this.hitTimer > 0 && this.animNames.hit) {
+        this.switchClip('hit', 1.15, false);
+        return;
       }
       if (this.interactTimer > 0 && this.animNames.interact) {
         this.switchClip('interact', 1.1, false);
@@ -1031,6 +1049,13 @@ export class PlayableCharacter {
       rArmPitch = 72 * it;
       rElbow = 32 * it;
       torsoPitch -= 12 * it;
+    }
+
+    if (this.hitTimer > 0) {
+      const ht = Math.sin((this.hitTimer / this.hitDuration) * Math.PI);
+      torsoPitch += 24 * ht;
+      lArmPitch = 28 * ht;
+      rArmPitch = 28 * ht;
     }
 
     applyBoneCharAngles(this.rig.leftUpLeg, lUpLegPitch, 0, 0);

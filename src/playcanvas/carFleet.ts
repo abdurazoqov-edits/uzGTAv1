@@ -23,6 +23,7 @@ export interface SpecialAssetManifestItem {
 export interface ModelsManifest {
   version?: number;
   cars: CarManifestItem[];
+  people?: SpecialAssetManifestItem[];
   character?: SpecialAssetManifestItem | null;
   zombie?: SpecialAssetManifestItem | null;
   soldier?: SpecialAssetManifestItem | null;
@@ -135,12 +136,15 @@ function buildCenteredSubMesh(
   const posArr: number[] = [];
   const normArr: number[] = [];
   const uvArr: number[] = [];
+  const colArr: number[] = [];
   const idxArr: number[] = [];
 
   const numVerts = srcMesh.getPositions(posArr);
   if (numVerts < 3) return null;
   const numNorms = srcMesh.getNormals(normArr);
   const numUvs = srcMesh.getUvs(0, uvArr);
+  const numCols = srcMesh.getColors(colArr);
+  const hasCols = numCols >= numVerts && colArr.length >= numVerts * 4;
   const numIdx = srcMesh.getIndices(idxArr);
 
   const det =
@@ -152,6 +156,7 @@ function buildCenteredSubMesh(
   const outPos: number[] = [];
   const outNorm: number[] = [];
   const outUv: number[] = [];
+  const outCol: number[] = [];
   const outIdx: number[] = [];
   const vertRemap = new Map<number, number>();
 
@@ -190,6 +195,10 @@ function buildCenteredSubMesh(
     }
     if (numUvs >= numVerts) {
       outUv.push(uvArr[origIdx * 2], uvArr[origIdx * 2 + 1]);
+    }
+    if (hasCols) {
+      const co = origIdx * 4;
+      outCol.push(colArr[co], colArr[co + 1], colArr[co + 2], colArr[co + 3]);
     }
 
     const newIdx = vertRemap.size;
@@ -235,12 +244,356 @@ function buildCenteredSubMesh(
   if (outUv.length === (outPos.length / 3) * 2) {
     mesh.setUvs(0, outUv);
   }
+  if (hasCols && outCol.length === (outPos.length / 3) * 4) {
+    mesh.setColors(outCol, 4);
+  }
   mesh.setIndices(outIdx);
   mesh.update(pc.PRIMITIVE_TRIANGLES);
 
   const bounds = new pc.BoundingBox();
   bounds.setMinMax(new pc.Vec3(minX, minY, minZ), new pc.Vec3(maxX, maxY, maxZ));
   return { mesh, bounds };
+}
+
+/**
+ * Companion Wheel-Part Harvester (e.g. Malibu's separate 17" aluminium rims, brake discs,
+ * lug nuts & center caps that live in different meshes from the rubber tires!):
+ * Scans all remaining visible exterior meshes using 0.2mm DSU connected-component islands and
+ * moves ONLY disconnected wheel sub-islands strictly inside the 4 wheel cylinders into each
+ * wheel's SpinPivot — leaving 100% of body panels, fenders, grilles & trim completely untouched!
+ */
+function attachCompanionWheelParts(
+  device: pc.GraphicsDevice,
+  wrapper: pc.Entity,
+  renderComps: pc.RenderComponent[],
+  rigs: WheelRig[],
+  centers: Array<{ key: string; x: number; y: number; z: number }>,
+  wheelR: number,
+  tireWidth: number
+): void {
+  if (rigs.length !== 4 || centers.length !== 4) return;
+
+  const invWrapper = wrapper.getWorldTransform().clone().invert();
+  const toWrapper = new pc.Mat4();
+  const frontZ = (centers[0].z + centers[1].z) * 0.5;
+  const rearZ = (centers[2].z + centers[3].z) * 0.5;
+  const wheelY = (centers[0].y + centers[1].y + centers[2].y + centers[3].y) * 0.25;
+  const halfTrack =
+    (Math.abs(centers[0].x) + Math.abs(centers[1].x) + Math.abs(centers[2].x) + Math.abs(centers[3].x)) * 0.25;
+
+  const maxIslandDia = wheelR * 2.16;
+  const maxIslandWidth = Math.max(0.38, tireWidth * 1.52);
+  const minWheelInnerX = halfTrack - Math.max(0.18, tireWidth * 0.92);
+  const maxWheelOuterX = halfTrack + Math.max(0.18, tireWidth * 0.92);
+  const maxAllowedRadSq = (wheelR * 1.04) * (wheelR * 1.04);
+
+  let partCounter = 0;
+
+  for (const rc of renderComps) {
+    if (!rc.enabled || !rc.entity.enabled) continue;
+    const entName = rc.entity.name || '';
+    if (NON_WHEEL_MESH_RE.test(entName) || /^Int_/i.test(entName)) continue;
+
+    for (const mi of rc.meshInstances) {
+      if (!mi.visible || mi.instancingData || !mi.mesh || !mi.material) continue;
+      const matName = mi.material.name || '';
+      if (NON_WHEEL_MESH_RE.test(matName)) continue;
+      if (mi.material instanceof pc.StandardMaterial) {
+        const em = mi.material.emissive;
+        if (em.r + em.g + em.b > 0.25) continue;
+      }
+
+      toWrapper.mul2(invWrapper, mi.node.getWorldTransform());
+      const srcMesh = mi.mesh;
+      const srcMat = mi.material;
+
+      const posArr: number[] = [];
+      const nVerts = srcMesh.getPositions(posArr);
+      if (nVerts < 12) continue;
+
+      const m = toWrapper.data;
+      const m0 = m[0], m1 = m[1], m2 = m[2];
+      const m4 = m[4], m5 = m[5], m6 = m[6];
+      const m8 = m[8], m9 = m[9], m10 = m[10];
+      const m12 = m[12], m13 = m[13], m14 = m[14];
+
+      // Quick vertex-zone precheck: skip meshes with zero vertices inside any wheel cylinder
+      const wPos = new Float32Array(nVerts * 3);
+      let inWheelZone = 0;
+      for (let i = 0; i < nVerts; i++) {
+        const o = i * 3;
+        const x = posArr[o], y = posArr[o + 1], z = posArr[o + 2];
+        const wx = m0 * x + m4 * y + m8 * z + m12;
+        const wy = m1 * x + m5 * y + m9 * z + m13;
+        const wz = m2 * x + m6 * y + m10 * z + m14;
+        wPos[o] = wx;
+        wPos[o + 1] = wy;
+        wPos[o + 2] = wz;
+
+        const ax = Math.abs(wx);
+        if (wy <= wheelY + wheelR * 1.06 && ax >= minWheelInnerX && ax <= maxWheelOuterX) {
+          const dy = wy - wheelY;
+          const dzF = wz - frontZ;
+          const dzR = wz - rearZ;
+          if (dy * dy + dzF * dzF <= maxAllowedRadSq || dy * dy + dzR * dzR <= maxAllowedRadSq) {
+            inWheelZone++;
+          }
+        }
+      }
+      if (inWheelZone < 16) continue;
+
+      const normArr: number[] = [];
+      const uv0Arr: number[] = [];
+      const uv1Arr: number[] = [];
+      const colArr: number[] = [];
+      const idxArr: number[] = [];
+      const nNorms = srcMesh.getNormals(normArr);
+      const nUv0 = srcMesh.getUvs(0, uv0Arr);
+      const nUv1 = srcMesh.getUvs(1, uv1Arr);
+      const nCols = srcMesh.getColors(colArr);
+      const nIdx = srcMesh.getIndices(idxArr);
+      const hasNorms = nNorms >= nVerts;
+      const hasUv0 = nUv0 >= nVerts;
+      const hasUv1 = nUv1 >= nVerts;
+      const hasCols = nCols >= nVerts && colArr.length >= nVerts * 4;
+
+      // 0.2mm DSU connected-component island clustering
+      const vToUnique = new Int32Array(nVerts);
+      const posHash = new Map<number, number>();
+      let uniqueCount = 0;
+      for (let i = 0; i < nVerts; i++) {
+        const o = i * 3;
+        const qx = Math.max(0, Math.min(65535, Math.round(wPos[o] * 5000) + 32768));
+        const qy = Math.max(0, Math.min(65535, Math.round(wPos[o + 1] * 5000) + 32768));
+        const qz = Math.max(0, Math.min(65535, Math.round(wPos[o + 2] * 5000) + 32768));
+        const key = qx + qy * 65536 + qz * 4294967296;
+        let uid = posHash.get(key);
+        if (uid === undefined) {
+          uid = uniqueCount++;
+          posHash.set(key, uid);
+        }
+        vToUnique[i] = uid;
+      }
+      posHash.clear();
+
+      const parent = new Int32Array(uniqueCount);
+      for (let i = 0; i < uniqueCount; i++) parent[i] = i;
+      const findRoot = (a: number): number => {
+        let r = a;
+        while (parent[r] !== r) r = parent[r];
+        while (parent[a] !== r) {
+          const next = parent[a];
+          parent[a] = r;
+          a = next;
+        }
+        return r;
+      };
+      const unite = (a: number, b: number): void => {
+        const ra = findRoot(a);
+        const rb = findRoot(b);
+        if (ra !== rb) parent[ra] = rb;
+      };
+
+      const triCount = nIdx > 0 ? Math.floor(nIdx / 3) : Math.floor(nVerts / 3);
+      for (let t = 0; t < triCount; t++) {
+        const i0 = nIdx > 0 ? idxArr[t * 3] : t * 3;
+        const i1 = nIdx > 0 ? idxArr[t * 3 + 1] : t * 3 + 1;
+        const i2 = nIdx > 0 ? idxArr[t * 3 + 2] : t * 3 + 2;
+        unite(vToUnique[i0], vToUnique[i1]);
+        unite(vToUnique[i1], vToUnique[i2]);
+      }
+
+      const rootToComp = new Int32Array(uniqueCount).fill(-1);
+      let numComps = 0;
+      const vertComp = new Int32Array(nVerts);
+      for (let i = 0; i < nVerts; i++) {
+        const r = findRoot(vToUnique[i]);
+        let cid = rootToComp[r];
+        if (cid === -1) {
+          cid = numComps++;
+          rootToComp[r] = cid;
+        }
+        vertComp[i] = cid;
+      }
+
+      const cMinX = new Float32Array(numComps).fill(Infinity);
+      const cMaxX = new Float32Array(numComps).fill(-Infinity);
+      const cMinY = new Float32Array(numComps).fill(Infinity);
+      const cMaxY = new Float32Array(numComps).fill(-Infinity);
+      const cMinZ = new Float32Array(numComps).fill(Infinity);
+      const cMaxZ = new Float32Array(numComps).fill(-Infinity);
+
+      for (let i = 0; i < nVerts; i++) {
+        const c = vertComp[i];
+        const o = i * 3;
+        const wx = wPos[o], wy = wPos[o + 1], wz = wPos[o + 2];
+        if (wx < cMinX[c]) cMinX[c] = wx;
+        if (wx > cMaxX[c]) cMaxX[c] = wx;
+        if (wy < cMinY[c]) cMinY[c] = wy;
+        if (wy > cMaxY[c]) cMaxY[c] = wy;
+        if (wz < cMinZ[c]) cMinZ[c] = wz;
+        if (wz > cMaxZ[c]) cMaxZ[c] = wz;
+      }
+
+      const compBucket = new Int8Array(numComps).fill(4);
+      let candidateComps = 0;
+      for (let c = 0; c < numComps; c++) {
+        const spanX = cMaxX[c] - cMinX[c];
+        const spanY = cMaxY[c] - cMinY[c];
+        const spanZ = cMaxZ[c] - cMinZ[c];
+        if (spanX > maxIslandWidth || spanY > maxIslandDia || spanZ > maxIslandDia) continue;
+        if (cMaxY[c] > wheelY + wheelR * 1.08) continue;
+
+        const cx = (cMinX[c] + cMaxX[c]) * 0.5;
+        const cy = (cMinY[c] + cMaxY[c]) * 0.5;
+        const cz = (cMinZ[c] + cMaxZ[c]) * 0.5;
+        const ax = Math.abs(cx);
+        if (ax < minWheelInnerX || ax > maxWheelOuterX) continue;
+
+        const isRight = cx >= 0 ? 1 : 0;
+        const dy = cy - wheelY;
+        const distF = Math.hypot(dy, cz - frontZ);
+        const distR = Math.hypot(dy, cz - rearZ);
+        if (distF < wheelR * 0.62 && distF <= distR) {
+          compBucket[c] = isRight;
+          candidateComps++;
+        } else if (distR < wheelR * 0.62) {
+          compBucket[c] = 2 + isRight;
+          candidateComps++;
+        }
+      }
+      if (candidateComps === 0) continue;
+
+      // Exact per-vertex radial guard: reject ANY island whose vertices poke outside the wheel cylinder
+      const compMaxRadSq = new Float32Array(numComps);
+      for (let i = 0; i < nVerts; i++) {
+        const c = vertComp[i];
+        const q = compBucket[c];
+        if (q === 4) continue;
+        const o = i * 3;
+        const dy = wPos[o + 1] - centers[q].y;
+        const dz = wPos[o + 2] - centers[q].z;
+        const r2 = dy * dy + dz * dz;
+        if (r2 > compMaxRadSq[c]) compMaxRadSq[c] = r2;
+      }
+
+      let acceptedComps = 0;
+      for (let c = 0; c < numComps; c++) {
+        if (compBucket[c] === 4) continue;
+        if (compMaxRadSq[c] > maxAllowedRadSq) {
+          compBucket[c] = 4;
+        } else {
+          acceptedComps++;
+        }
+      }
+      if (acceptedComps === 0) continue;
+
+      const det =
+        m0 * (m5 * m10 - m6 * m9) -
+        m1 * (m4 * m10 - m6 * m8) +
+        m2 * (m4 * m9 - m5 * m8);
+      const flipWinding = det < 0;
+
+      const wNorm = hasNorms ? new Float32Array(nVerts * 3) : null;
+      if (wNorm) {
+        for (let i = 0; i < nVerts; i++) {
+          const o = i * 3;
+          const nx = normArr[o], ny = normArr[o + 1], nz = normArr[o + 2];
+          const wnx = m0 * nx + m4 * ny + m8 * nz;
+          const wny = m1 * nx + m5 * ny + m9 * nz;
+          const wnz = m2 * nx + m6 * ny + m10 * nz;
+          const nl = Math.hypot(wnx, wny, wnz) || 1;
+          wNorm[o] = wnx / nl;
+          wNorm[o + 1] = wny / nl;
+          wNorm[o + 2] = wnz / nl;
+        }
+      }
+
+      const buckets = Array.from({ length: 5 }, () => ({
+        remap: new Int32Array(nVerts).fill(-1),
+        pos: [] as number[],
+        norm: [] as number[],
+        uv0: [] as number[],
+        uv1: [] as number[],
+        col: [] as number[],
+        idx: [] as number[],
+        nextVert: 0,
+      }));
+
+      const pushVert = (bIdx: number, origIdx: number, ox: number, oy: number, oz: number): number => {
+        const b = buckets[bIdx];
+        const existing = b.remap[origIdx];
+        if (existing !== -1) return existing;
+        const o = origIdx * 3;
+        b.pos.push(wPos[o] - ox, wPos[o + 1] - oy, wPos[o + 2] - oz);
+        if (wNorm) b.norm.push(wNorm[o], wNorm[o + 1], wNorm[o + 2]);
+        if (hasUv0) b.uv0.push(uv0Arr[origIdx * 2], uv0Arr[origIdx * 2 + 1]);
+        if (hasUv1) b.uv1.push(uv1Arr[origIdx * 2], uv1Arr[origIdx * 2 + 1]);
+        if (hasCols) {
+          const co = origIdx * 4;
+          b.col.push(colArr[co], colArr[co + 1], colArr[co + 2], colArr[co + 3]);
+        }
+        const ni = b.nextVert++;
+        b.remap[origIdx] = ni;
+        return ni;
+      };
+
+      for (let t = 0; t < triCount; t++) {
+        const i0 = nIdx > 0 ? idxArr[t * 3] : t * 3;
+        const i1 = nIdx > 0 ? idxArr[t * 3 + 1] : t * 3 + 1;
+        const i2 = nIdx > 0 ? idxArr[t * 3 + 2] : t * 3 + 2;
+        const bIdx = compBucket[vertComp[i0]];
+        const ox = bIdx < 4 ? centers[bIdx].x : 0;
+        const oy = bIdx < 4 ? centers[bIdx].y : 0;
+        const oz = bIdx < 4 ? centers[bIdx].z : 0;
+        const n0 = pushVert(bIdx, i0, ox, oy, oz);
+        const n1 = pushVert(bIdx, i1, ox, oy, oz);
+        const n2 = pushVert(bIdx, i2, ox, oy, oz);
+        if (flipWinding) buckets[bIdx].idx.push(n0, n2, n1);
+        else buckets[bIdx].idx.push(n0, n1, n2);
+      }
+
+      const wheelIdxTotal =
+        buckets[0].idx.length + buckets[1].idx.length + buckets[2].idx.length + buckets[3].idx.length;
+      if (wheelIdxTotal < 18) continue;
+
+      const buildMesh = (b: (typeof buckets)[number]): pc.Mesh => {
+        const mesh = new pc.Mesh(device);
+        mesh.setPositions(b.pos);
+        if (b.norm.length === b.pos.length) mesh.setNormals(b.norm);
+        else mesh.setNormals(pc.calculateNormals(b.pos, b.idx));
+        if (b.uv0.length === (b.pos.length / 3) * 2) mesh.setUvs(0, b.uv0);
+        if (b.uv1.length === (b.pos.length / 3) * 2) mesh.setUvs(1, b.uv1);
+        if (hasCols && b.col.length === (b.pos.length / 3) * 4) mesh.setColors(b.col, 4);
+        mesh.setIndices(b.idx);
+        mesh.update(pc.PRIMITIVE_TRIANGLES);
+        return mesh;
+      };
+
+      mi.visible = false;
+      for (let q = 0; q < 4; q++) {
+        if (buckets[q].idx.length < 3) continue;
+        const compEnt = new pc.Entity(`Wheel_${centers[q].key}_RimPart_${partCounter++}`);
+        compEnt.addComponent('render', {
+          meshInstances: [new pc.MeshInstance(buildMesh(buckets[q]), srcMat)],
+          castShadows: true,
+          receiveShadows: true,
+        });
+        rigs[q].spinPivot.addChild(compEnt);
+      }
+
+      // Keep any non-wheel remainder (e.g. Malibu brushed-aluminium interior/door trim!) intact on body
+      if (buckets[4].idx.length >= 3) {
+        const remEnt = new pc.Entity(`Body_TrimRemainder_${partCounter++}`);
+        remEnt.addComponent('render', {
+          meshInstances: [new pc.MeshInstance(buildMesh(buckets[4]), srcMat)],
+          castShadows: true,
+          receiveShadows: true,
+        });
+        wrapper.addChild(remEnt);
+      }
+    }
+  }
 }
 
 /**
@@ -566,6 +919,20 @@ function extractMergedFourCornerWheels(
 
   if (rigs.length === 4) {
     bestCandidate.mi.visible = false;
+    const wheelCenters = corners.map((c) => {
+      const p = bestCandidate!.cornerCenters[c.key];
+      return { key: c.key, x: p.x, y: p.y, z: p.z };
+    });
+    // Also attach companion 17" rims, brake discs, lug nuts & center caps from other meshes (e.g. malibu_opt.glb!)
+    attachCompanionWheelParts(
+      device,
+      wrapper,
+      renderComps,
+      rigs,
+      wheelCenters,
+      bestCandidate.radius,
+      Math.max(0.22, bestCandidate.radius * 0.72)
+    );
     return rigs;
   }
   return [];
@@ -1071,6 +1438,9 @@ function extractEmbeddedBodyWheels(
     });
   }
 
+  // Also attach any companion wheel rims/hubcaps living in secondary meshes (e.g. multi-mesh Gentra/sedans)
+  attachCompanionWheelParts(device, wrapper, renderComps, rigs, centers, wheelR, avgTireW);
+
   return rigs;
 }
 
@@ -1082,6 +1452,7 @@ export class PlayCanvasCarFleet {
   public readonly root: pc.Entity;
   public cars: PlayCanvasCar[] = [];
   public activeCarId: string | null = null;
+  public manifestPeople: SpecialAssetManifestItem[] = [];
   public manifestCharacter: SpecialAssetManifestItem | null = null;
   public manifestZombie: SpecialAssetManifestItem | null = null;
   public manifestSoldier: SpecialAssetManifestItem | null = null;
@@ -1187,6 +1558,15 @@ export class PlayCanvasCarFleet {
         const mat = mi.material;
         if (mat instanceof pc.StandardMaterial) {
           mat.envAtlas = null;
+          // Convert KHR_materials_transmission glass into crisp translucent automotive glass (avoids uSceneColorMap errors & GPU overhead)
+          if (mat.useDynamicRefraction || mat.refraction > 0) {
+            mat.useDynamicRefraction = false;
+            mat.refraction = 0;
+            mat.opacity = Math.min(mat.opacity > 0.05 ? mat.opacity : 0.42, 0.46);
+            mat.blendType = pc.BLEND_NORMAL;
+            mat.depthWrite = false;
+            mat.gloss = Math.max(mat.gloss, 0.92);
+          }
           if (mat.gloss < 0.35 && !/tire|rubber|wheel|seat|interior/i.test(mat.name || '')) {
             mat.gloss = Math.max(mat.gloss, 0.52);
           }
@@ -1217,16 +1597,21 @@ export class PlayCanvasCarFleet {
       const sizeX = Math.max(rawBounds.halfExtents.x * 2, 0.001);
       const sizeZ = Math.max(rawBounds.halfExtents.z * 2, 0.001);
       const maxHoriz = Math.max(sizeX, sizeZ);
-      const targetLen = /damas|matiz/i.test(carName) ? 3.55 : TARGET_CAR_LENGTH;
+      const targetLen = /damas|matiz/i.test(carName)
+        ? 3.55
+        : /malibu/i.test(carName)
+          ? 4.68
+          : TARGET_CAR_LENGTH;
       const scale = targetLen / maxHoriz;
       orientGroup.setLocalScale(scale, scale, scale);
 
       // Align long axis along -Z (forward).
       // - X-aligned cars (like Damas with front at -X): -90 deg sends -X -> -Z
-      // - +Z-facing cars (like Matiz with front headlights at +Z): 180 deg sends +Z -> -Z
+      // - +Z-facing cars (Matiz, Malibu with headlights at +Z): 180 deg sends +Z -> -Z
+      // - Gentra & Cobalt natively face -Z already (0 deg)
       if (sizeX > sizeZ * 1.12) {
         orientGroup.setLocalEulerAngles(0, -90, 0);
-      } else if (/matiz/i.test(carName)) {
+      } else if (/matiz|malibu/i.test(carName)) {
         orientGroup.setLocalEulerAngles(0, 180, 0);
       }
 
@@ -1404,14 +1789,17 @@ export class PlayCanvasCarFleet {
       if (res.ok) {
         const json = await res.json();
         const cars = Array.isArray(json?.cars) ? json.cars : [];
+        const people = Array.isArray(json?.people) ? json.people : [];
+        this.manifestPeople = people;
         this.manifestCharacter = json?.character || null;
         this.manifestZombie = json?.zombie || null;
         this.manifestSoldier = json?.soldier || null;
         this.manifestTashkent = json?.landmarkTashkent || null;
         this.manifestRegiston = json?.landmarkRegiston || null;
         return {
-          version: json?.version ?? 4,
+          version: json?.version ?? 5,
           cars,
+          people,
           character: this.manifestCharacter,
           zombie: this.manifestZombie,
           soldier: this.manifestSoldier,
@@ -1424,6 +1812,7 @@ export class PlayCanvasCarFleet {
     }
     return {
       cars: [],
+      people: [],
       character: null,
       zombie: null,
       soldier: null,

@@ -1,8 +1,9 @@
 import * as pc from 'playcanvas';
-import { CarAudioEngine } from './audio';
+import { CarAudioEngine, EngineSoundProfile } from './audio';
 import { PlayCanvasCar, PlayCanvasCarFleet, CarSummary } from './carFleet';
 import { PlayableCharacter } from './character';
 import { CrashFxSystem } from './damage';
+import { CityPeopleManager } from './npcs';
 import { buildPlayCanvasOpenWorld, OpenWorldHandle, TimeOfDay } from './world';
 
 export type CameraMode = 'chase' | 'hood' | 'orbit';
@@ -63,6 +64,7 @@ export class PlayCanvasCarGame {
   public readonly world: OpenWorldHandle;
   public readonly fleet: PlayCanvasCarFleet;
   public readonly character: PlayableCharacter;
+  public readonly people: CityPeopleManager;
   public readonly crashFx: CrashFxSystem;
 
   private readonly cameraEntity: pc.Entity;
@@ -166,6 +168,7 @@ export class PlayCanvasCarGame {
       farClip: 980,
       toneMapping: pc.TONEMAP_ACES,
     });
+    this.cameraEntity.camera?.requestSceneColorMap(true);
     this.cameraEntity.setLocalPosition(this.camPos);
     this.app.root.addChild(this.cameraEntity);
 
@@ -174,6 +177,7 @@ export class PlayCanvasCarGame {
     this.fleet = new PlayCanvasCarFleet(this.app);
     this.character = new PlayableCharacter(this.app);
     this.character.setVisible(false);
+    this.people = new CityPeopleManager(this.app, this.world, this.audio);
     this.crashFx = new CrashFxSystem(this.app);
 
     this.bindCameraOrbitGestures();
@@ -200,12 +204,17 @@ export class PlayCanvasCarGame {
       this.callbacks.onLoadProgress?.(label, pct);
     });
 
-    this.callbacks.onLoadProgress?.('Spawning Road Traffic & Character…', 92);
+    this.callbacks.onLoadProgress?.('Spawning Road Traffic, People & Character…', 92);
     await Promise.all([
       this.fleet.spawnUserCarsAsRoadTraffic(this.world, this.isMobile),
       manifest.character?.url
         ? this.character.loadFromUrl(manifest.character.url, manifest.character.fileName)
         : this.character.loadDefaultRealHuman(),
+      this.people.spawnCityPeople(
+        manifest.people || [],
+        manifest.character?.url ?? null,
+        this.isMobile
+      ),
     ]);
 
     const first = this.fleet.getActiveCar();
@@ -363,7 +372,17 @@ export class PlayCanvasCarGame {
 
     this.punchCooldown = 0.36;
     this.character.triggerPunch();
-    this.audio.playPunchSwing();
+    const landed = this.people.handlePlayerMeleeAttack(
+      this.character.x,
+      this.character.z,
+      this.character.yaw,
+      false
+    );
+    if (landed) {
+      this.camShakeTimer = Math.max(this.camShakeTimer, 0.14);
+    } else {
+      this.audio.playPunchSwing();
+    }
   }
 
   /**
@@ -375,7 +394,17 @@ export class PlayCanvasCarGame {
 
     this.kickCooldown = 0.50;
     this.character.triggerKick();
-    this.audio.playPunchSwing();
+    const landed = this.people.handlePlayerMeleeAttack(
+      this.character.x,
+      this.character.z,
+      this.character.yaw,
+      true
+    );
+    if (landed) {
+      this.camShakeTimer = Math.max(this.camShakeTimer, 0.19);
+    } else {
+      this.audio.playPunchSwing();
+    }
   }
 
   /**
@@ -456,7 +485,7 @@ export class PlayCanvasCarGame {
       this.chasePitchDeg = 0;
       this.chaseYawOffsetDeg = 0;
       this.snapCameraToCar(target);
-      this.audio.playHorn();
+      this.audio.playCarEnter();
       this.emitTelemetryNow();
     }
   }
@@ -512,7 +541,7 @@ export class PlayCanvasCarGame {
     this.chasePitchDeg = 0;
     this.chaseYawOffsetDeg = 0;
     this.snapCameraToCar(car);
-    this.audio.playHorn();
+    this.audio.playCarEnter();
     this.emitTelemetryNow();
   }
 
@@ -661,7 +690,37 @@ export class PlayCanvasCarGame {
       playerPos.set(car.x, car.y, car.z);
     }
 
-    this.world.update(dt, this.elapsedSec, playerPos);
+    this.people.update(
+      dt,
+      this.elapsedSec,
+      playerPos.x,
+      playerPos.z,
+      this.playerMode === 'foot',
+      (npcX, npcZ, isKick) => {
+        if (this.playerMode !== 'foot') return;
+        if (isKick) {
+          this.audio.playKickHit();
+        } else {
+          this.audio.playPunchHit();
+        }
+        this.character.triggerHitReceive();
+        this.camShakeTimer = Math.max(this.camShakeTimer, isKick ? 0.22 : 0.16);
+        // Subtle push-back away from attacking NPC
+        const dx = this.character.x - npcX;
+        const dz = this.character.z - npcZ;
+        const d = Math.hypot(dx, dz) || 1;
+        const pushDist = isKick ? 0.42 : 0.28;
+        const pushed = this.resolveWorldCollisions(
+          this.character.x + (dx / d) * pushDist,
+          this.character.z + (dz / d) * pushDist,
+          0.55
+        );
+        const gy = this.world.getTerrainHeight(pushed.x, pushed.z);
+        this.character.setPosition(pushed.x, gy, pushed.z, this.character.yaw);
+      }
+    );
+
+    this.world.update(dt, this.elapsedSec, playerPos, this.people.getPedestrianPositions());
     this.crashFx.update(dt);
 
     for (let i = 0; i < this.fleet.cars.length; i++) {
@@ -805,13 +864,59 @@ export class PlayCanvasCarGame {
     const brakeInput = this.controls.brake ? 1 : 0;
     const driftHeld = this.controls.drift;
 
+    // Realistic per-model speeds & acceleration (moderately reduced so the big city feels expansive!)
+    const nameLower = (car.name || '').toLowerCase();
+    let baseMaxSpeed = 23.6;  // ~85 km/h default sedan
+    let nitroMaxSpeed = 30.6; // ~110 km/h nitro
+    let baseAccel = 12.0;
+    let nitroAccel = 18.0;
+    let maxReverse = -9.2;
+    let engineProfile: EngineSoundProfile = 'other';
+
+    if (nameLower.includes('malibu')) {
+      baseMaxSpeed = 27.8;  // ~100 km/h flagship turbo sedan
+      nitroMaxSpeed = 36.1; // ~130 km/h nitro
+      baseAccel = 14.5;
+      nitroAccel = 21.5;
+      maxReverse = -10.5;
+      engineProfile = 'malibu';
+    } else if (nameLower.includes('gentra') || nameLower.includes('jentra') || nameLower.includes('lacetti')) {
+      baseMaxSpeed = 24.5;  // ~88 km/h DOHC sedan
+      nitroMaxSpeed = 31.8; // ~114 km/h nitro
+      baseAccel = 12.6;
+      nitroAccel = 18.8;
+      maxReverse = -9.5;
+      engineProfile = 'gentra';
+    } else if (nameLower.includes('cobalt')) {
+      baseMaxSpeed = 23.2;  // ~84 km/h balanced sedan
+      nitroMaxSpeed = 30.0; // ~108 km/h nitro
+      baseAccel = 11.8;
+      nitroAccel = 17.6;
+      maxReverse = -9.2;
+      engineProfile = 'cobalt';
+    } else if (nameLower.includes('matiz')) {
+      baseMaxSpeed = 19.8;  // ~71 km/h nimble compact hatchback
+      nitroMaxSpeed = 25.5; // ~92 km/h nitro
+      baseAccel = 10.8;
+      nitroAccel = 16.0;
+      maxReverse = -8.2;
+      engineProfile = 'other';
+    } else if (nameLower.includes('damas')) {
+      baseMaxSpeed = 17.5;  // ~63 km/h microvan
+      nitroMaxSpeed = 22.8; // ~82 km/h nitro
+      baseAccel = 9.4;
+      nitroAccel = 14.2;
+      maxReverse = -7.5;
+      engineProfile = 'other';
+    }
+
     // Auto-Nitro kicks in when GAS is held at full throttle! (Plus manual NOS button anytime!)
     if (throttle > 0 && brakeInput === 0) {
       this.fullGasHoldSec += dt;
     } else {
       this.fullGasHoldSec = 0;
     }
-    const autoFullThrottleNitro = this.fullGasHoldSec > 1.5 && forwardSpeed > 15.5;
+    const autoFullThrottleNitro = this.fullGasHoldSec > 1.6 && forwardSpeed > baseMaxSpeed * 0.62;
     const nitroActive = (this.controls.nitro || autoFullThrottleNitro) && this.nitroFuel > 0.02 && throttle > 0;
     this.nitroActiveNow = nitroActive;
 
@@ -821,9 +926,8 @@ export class PlayCanvasCarGame {
       this.nitroFuel = Math.min(1, this.nitroFuel + dt * 0.14);
     }
 
-    const maxSpeed = nitroActive ? 49.0 : 35.0;
-    const maxReverse = -14.0;
-    const accelRate = nitroActive ? 29.0 : 18.5;
+    const maxSpeed = nitroActive ? nitroMaxSpeed : baseMaxSpeed;
+    const accelRate = nitroActive ? nitroAccel : baseAccel;
     const prevForwardSpeed = forwardSpeed;
 
     if (this.grounded) {
@@ -955,7 +1059,7 @@ export class PlayCanvasCarGame {
               intensity
             );
             this.crashFx.spawnImpactSparks(hitPt, intoPlayer, intensity);
-            this.audio.playCarCrash(intensity);
+            this.audio.playCarToCarCrash(intensity);
             this.camShakeTimer = Math.max(this.camShakeTimer, 0.16 + intensity * 0.22);
             this.crashSfxCooldown = 0.22;
           }
@@ -1008,13 +1112,15 @@ export class PlayCanvasCarGame {
             car.damageRig.applyImpact(hitPt, intoPlayer, intensity);
             other.damageRig.applyImpact(hitPt, intoOther, intensity);
             this.crashFx.spawnImpactSparks(hitPt, intoPlayer, intensity);
-            this.audio.playCarCrash(intensity);
+            this.audio.playCarToCarCrash(intensity);
             this.camShakeTimer = Math.max(this.camShakeTimer, 0.16 + intensity * 0.22);
             this.crashSfxCooldown = 0.22;
           }
         }
       }
     }
+
+    this.people.handleCarBump(nextX, nextZ, this.velX, this.velZ, playerRadius);
 
     const prevGround = this.world.getTerrainHeight(car.x, car.z);
     const nextGround = this.world.getTerrainHeight(nextX, nextZ);
@@ -1080,11 +1186,11 @@ export class PlayCanvasCarGame {
       w.spinPivot.setLocalEulerAngles(-this.wheelSpinDeg * flipSign, 0, 0);
     }
 
-    const speedNorm = Math.min(1, Math.abs(forwardSpeed) / 36);
-    const rpmNorm = 0.14 + ((speedNorm * 5.2) % 1) * 0.72 + speedNorm * 0.14;
+    const speedNorm = Math.min(1, Math.abs(forwardSpeed) / Math.max(16, baseMaxSpeed));
+    const rpmNorm = 0.14 + ((speedNorm * 4.6) % 1) * 0.72 + speedNorm * 0.14;
     const driftSound =
-      this.grounded && Math.abs(lateralSpeed) > 3.2
-        ? Math.min(1, (Math.abs(lateralSpeed) - 3.2) / 8.0)
+      this.grounded && Math.abs(lateralSpeed) > 3.0
+        ? Math.min(1, (Math.abs(lateralSpeed) - 3.0) / 7.5)
         : 0;
 
     this.audio.updateWorld({
@@ -1095,6 +1201,7 @@ export class PlayCanvasCarGame {
       nitroActive,
       waterProximity: this.world.getWaterProximity(car.x, car.z),
       trafficProximity: this.world.getNearestTrafficProximity(car.x, car.z),
+      engineProfile,
     });
   }
 
@@ -1192,15 +1299,15 @@ export class PlayCanvasCarGame {
       gear = 'R';
     } else if (speedKmh < 2) {
       gear = 'P';
-    } else if (speedKmh < 26) {
+    } else if (speedKmh < 18) {
       gear = '1';
-    } else if (speedKmh < 52) {
+    } else if (speedKmh < 38) {
       gear = '2';
-    } else if (speedKmh < 82) {
+    } else if (speedKmh < 58) {
       gear = '3';
-    } else if (speedKmh < 112) {
+    } else if (speedKmh < 80) {
       gear = '4';
-    } else if (speedKmh < 142) {
+    } else if (speedKmh < 104) {
       gear = '5';
     } else {
       gear = '6';
@@ -1211,7 +1318,7 @@ export class PlayCanvasCarGame {
         ? Math.min(1, this.character.speed / 7.4)
         : speedKmh < 2
           ? 0.12
-          : Math.min(1, 0.22 + ((speedKmh % 28) / 28) * 0.72 + (speedKmh > 120 ? 0.14 : 0));
+          : Math.min(1, 0.22 + ((speedKmh % 22) / 22) * 0.70 + (speedKmh > 92 ? 0.14 : 0));
 
     return {
       playerMode: this.playerMode,

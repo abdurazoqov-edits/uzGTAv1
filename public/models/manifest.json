@@ -1,7 +1,7 @@
 {
-  "version": 4,
-  "generatedAt": "2026-11-28T15:16:01.858Z",
-  "count": 3,
+  "version": 5,
+  "generatedAt": "2026-11-28T16:55:04.238Z",
+  "count": 5,
   "cars": [
     {
       "id": "car_cobalt_opt_1",
@@ -20,7 +20,23 @@
       "name": "Damas"
     },
     {
-      "id": "car_matiz_3",
+      "id": "car_gentra_3",
+      "fileName": "gentra.glb",
+      "url": "./models/gentra.glb",
+      "sizeBytes": 936548,
+      "source": "models",
+      "name": "Gentra"
+    },
+    {
+      "id": "car_malibu_opt_4",
+      "fileName": "malibu_opt.glb",
+      "url": "./models/malibu_opt.glb",
+      "sizeBytes": 4616560,
+      "source": "models",
+      "name": "Malibu"
+    },
+    {
+      "id": "car_matiz_5",
       "fileName": "matiz.glb",
       "url": "./models/matiz.glb",
       "sizeBytes": 789484,
@@ -28,6 +44,7 @@
       "name": "Matiz"
     }
   ],
+  "people": [],
   "character": {
     "fileName": "character.glb",
     "url": "./models/character.glb",

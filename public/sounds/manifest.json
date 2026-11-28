@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "generatedAt": "2026-11-28T16:55:04.245Z",
+  "categories": {
+    "hit": [],
+    "fall": [],
+    "npc_voice": [],
+    "car_enter": [],
+    "car_crash": [],
+    "engine_malibu": [],
+    "engine_gentra": [],
+    "engine_cobalt": [],
+    "engine_other_cars": []
+  }
+}
