@@ -55,82 +55,6 @@ function detectMobileDevice(): boolean {
   return /Android|iPhone|iPad|iPod|Mobile|wv\)/i.test(ua);
 }
 
-interface BulletTracerSlot {
-  beam: pc.Entity;
-  flash: pc.Entity;
-  life: number;
-  maxLife: number;
-}
-
-class BulletTracerFx {
-  private readonly slots: BulletTracerSlot[] = [];
-  private cursor = 0;
-
-  constructor(app: pc.Application) {
-    const beamMat = new pc.StandardMaterial();
-    beamMat.diffuse.set(1.0, 0.92, 0.45);
-    beamMat.emissive.set(1.0, 0.82, 0.25);
-    beamMat.emissiveIntensity = 4.2;
-    beamMat.useLighting = false;
-    beamMat.update();
-
-    const flashMat = new pc.StandardMaterial();
-    flashMat.diffuse.set(1.0, 0.96, 0.72);
-    flashMat.emissive.set(1.0, 0.88, 0.42);
-    flashMat.emissiveIntensity = 5.0;
-    flashMat.useLighting = false;
-    flashMat.update();
-
-    for (let i = 0; i < 8; i++) {
-      const beam = new pc.Entity(`BulletTracer_${i}`);
-      beam.addComponent('render', { type: 'box', material: beamMat, castShadows: false, receiveShadows: false });
-      beam.enabled = false;
-      app.root.addChild(beam);
-
-      const flash = new pc.Entity(`MuzzleFlash_${i}`);
-      flash.addComponent('render', { type: 'sphere', material: flashMat, castShadows: false, receiveShadows: false });
-      flash.enabled = false;
-      app.root.addChild(flash);
-
-      this.slots.push({ beam, flash, life: 0, maxLife: 0.085 });
-    }
-  }
-
-  public spawn(ox: number, oy: number, oz: number, tx: number, ty: number, tz: number): void {
-    const slot = this.slots[this.cursor++ % this.slots.length];
-    const dx = tx - ox;
-    const dy = ty - oy;
-    const dz = tz - oz;
-    const dist = Math.max(0.25, Math.hypot(dx, dy, dz));
-
-    slot.beam.setLocalPosition((ox + tx) * 0.5, (oy + ty) * 0.5, (oz + tz) * 0.5);
-    slot.beam.lookAt(tx, ty, tz);
-    slot.beam.setLocalScale(0.036, 0.036, dist);
-    slot.beam.enabled = true;
-
-    slot.flash.setLocalPosition(ox, oy, oz);
-    slot.flash.setLocalScale(0.24, 0.24, 0.24);
-    slot.flash.enabled = true;
-
-    slot.life = slot.maxLife;
-  }
-
-  public update(dt: number): void {
-    for (let i = 0; i < this.slots.length; i++) {
-      const s = this.slots[i];
-      if (s.life <= 0) continue;
-      s.life -= dt;
-      if (s.life <= 0) {
-        s.beam.enabled = false;
-        s.flash.enabled = false;
-      } else {
-        const k = s.life / s.maxLife;
-        s.flash.setLocalScale(0.26 * k, 0.26 * k, 0.26 * k);
-      }
-    }
-  }
-}
-
 export class PlayCanvasCarGame {
   public readonly canvas: HTMLCanvasElement;
   public readonly app: pc.Application;
@@ -141,13 +65,11 @@ export class PlayCanvasCarGame {
   public readonly character: PlayableCharacter;
   public readonly crashFx: CrashFxSystem;
 
-  private readonly tracerFx: BulletTracerFx;
   private readonly cameraEntity: pc.Entity;
   private readonly callbacks: EngineCallbacks;
   private crashSfxCooldown = 0;
   private kickCooldown = 0;
   private rollCooldown = 0;
-  private shootCooldown = 0;
   private interactCooldown = 0;
 
   public controls: ControlState = {
@@ -253,7 +175,6 @@ export class PlayCanvasCarGame {
     this.character = new PlayableCharacter(this.app);
     this.character.setVisible(false);
     this.crashFx = new CrashFxSystem(this.app);
-    this.tracerFx = new BulletTracerFx(this.app);
 
     this.bindCameraOrbitGestures();
     this.bindKeyboard();
@@ -305,15 +226,8 @@ export class PlayCanvasCarGame {
 
   private bindCameraOrbitGestures(): void {
     const c = this.canvas;
-    c.addEventListener('contextmenu', (e) => {
-      if (this.playerMode === 'foot') e.preventDefault();
-    });
     c.addEventListener('pointerdown', (e) => {
       this.audio.unlock();
-      if (e.button === 2 && e.pointerType === 'mouse' && this.playerMode === 'foot') {
-        this.triggerShoot();
-        return;
-      }
       if (e.button !== 0 && e.pointerType === 'mouse') return;
       this.isDraggingCamera = true;
       this.lastDragX = e.clientX;
@@ -398,11 +312,6 @@ export class PlayCanvasCarGame {
             this.triggerRoll();
           }
           break;
-        case 'KeyG':
-          if (down && !e.repeat && this.playerMode === 'foot') {
-            this.triggerShoot();
-          }
-          break;
         case 'KeyX':
           if (down && !e.repeat && this.playerMode === 'foot') {
             this.triggerInteract();
@@ -482,30 +391,6 @@ export class PlayCanvasCarGame {
     const fwdZ = -Math.cos(camYawRad);
     this.character.triggerRoll(fwdX, fwdZ);
     this.audio.playDodgeRoll();
-  }
-
-  /**
-   * Gun Shoot (`Gun_Shoot` / `Idle_Gun_Shoot`) — Fires glowing tracer along aim direction!
-   */
-  public triggerShoot(): void {
-    this.audio.unlock();
-    if (this.playerMode !== 'foot' || this.shootCooldown > 0) return;
-
-    this.shootCooldown = 0.28;
-    this.character.yaw = this.footCamYawDeg;
-    this.character.setPosition(this.character.x, this.character.y, this.character.z, this.character.yaw);
-    this.character.triggerShoot();
-    this.audio.playGunshot(1.0);
-    this.camShakeTimer = Math.max(this.camShakeTimer, 0.08);
-
-    const yawRad = (this.character.yaw * Math.PI) / 180;
-    const dirX = -Math.sin(yawRad);
-    const dirZ = -Math.cos(yawRad);
-    const ox = this.character.x + dirX * 0.65;
-    const oy = this.character.y + 1.38;
-    const oz = this.character.z + dirZ * 0.65;
-
-    this.tracerFx.spawn(ox, oy, oz, ox + dirX * 48, oy, oz + dirZ * 48);
   }
 
   /**
@@ -756,7 +641,6 @@ export class PlayCanvasCarGame {
     if (this.punchCooldown > 0) this.punchCooldown = Math.max(0, this.punchCooldown - dt);
     if (this.kickCooldown > 0) this.kickCooldown = Math.max(0, this.kickCooldown - dt);
     if (this.rollCooldown > 0) this.rollCooldown = Math.max(0, this.rollCooldown - dt);
-    if (this.shootCooldown > 0) this.shootCooldown = Math.max(0, this.shootCooldown - dt);
     if (this.interactCooldown > 0) this.interactCooldown = Math.max(0, this.interactCooldown - dt);
     if (this.camShakeTimer > 0) this.camShakeTimer = Math.max(0, this.camShakeTimer - dt);
     if (this.crashSfxCooldown > 0) this.crashSfxCooldown = Math.max(0, this.crashSfxCooldown - dt);
@@ -779,7 +663,6 @@ export class PlayCanvasCarGame {
 
     this.world.update(dt, this.elapsedSec, playerPos);
     this.crashFx.update(dt);
-    this.tracerFx.update(dt);
 
     for (let i = 0; i < this.fleet.cars.length; i++) {
       const fc = this.fleet.cars[i];
@@ -821,8 +704,8 @@ export class PlayCanvasCarGame {
       inRight /= mag;
     }
 
-    const running = this.controls.sprint || mag > 0.92;
-    const moveSpeed = mag > 0.06 ? (running ? 7.4 : 4.0) * Math.min(1, mag) : 0;
+    const running = this.controls.sprint || mag > 0.78;
+    const moveSpeed = mag > 0.06 ? (running ? 7.4 : 3.8) * Math.min(1, mag) : 0;
 
     if (moveSpeed > 0.05) {
       const camYawRad = (this.footCamYawDeg * Math.PI) / 180;

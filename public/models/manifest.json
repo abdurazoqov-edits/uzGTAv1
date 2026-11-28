@@ -1,6 +1,6 @@
 {
   "version": 4,
-  "generatedAt": "2026-11-28T13:26:11.264Z",
+  "generatedAt": "2026-11-28T14:28:41.515Z",
   "count": 2,
   "cars": [
     {
@@ -20,7 +20,12 @@
       "name": "Damas"
     }
   ],
-  "character": null,
+  "character": {
+    "fileName": "character.glb",
+    "url": "./models/character.glb",
+    "sizeBytes": 1529248,
+    "source": "models"
+  },
   "zombie": null,
   "soldier": null,
   "landmarkTashkent": {
@@ -29,5 +34,10 @@
     "sizeBytes": 4620724,
     "source": "models"
   },
-  "landmarkRegiston": null
+  "landmarkRegiston": {
+    "fileName": "registan.glb",
+    "url": "./models/registan.glb",
+    "sizeBytes": 7660064,
+    "source": "models"
+  }
 }

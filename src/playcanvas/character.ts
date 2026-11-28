@@ -551,9 +551,6 @@ export class PlayableCharacter {
   private rollDirX = 0;
   private rollDirZ = -1;
 
-  private shootTimer = 0;
-  private readonly shootDuration = 0.36;
-
   private interactTimer = 0;
   private readonly interactDuration = 0.65;
 
@@ -644,7 +641,8 @@ export class PlayableCharacter {
   private mountContainer(resource: pc.ContainerResource, displayName: string): void {
     this.clearActiveModel();
 
-    const { wrapper, entity, rig } = instantiateNormalizedHumanGlb(this.app, resource, 1.78, true);
+    // Scale to 1.52m skeleton span (~1.72m head-to-toe) so character matches cars naturally!
+    const { wrapper, entity, rig } = instantiateNormalizedHumanGlb(this.app, resource, 1.52, true);
     if (this.flip180) {
       wrapper.setLocalEulerAngles(0, 180, 0);
     }
@@ -661,28 +659,34 @@ export class PlayableCharacter {
         entity.addComponent('anim', { activate: true, speed: 1.0 });
         const anim = entity.anim;
         if (anim) {
-          // Strip Armature prefix (e.g. "CharacterArmature|Idle_Neutral" -> "Idle_Neutral") before matching!
-          const cleanClipName = (raw: string | undefined) => (raw || '').replace(/^.*\|/, '').trim();
+          // CRITICAL: PlayCanvas names glTF sub-assets "<file>/animation/<idx>" — the REAL clip name
+          // (e.g. "CharacterArmature|Walk", "CharacterArmature|Run", "CharacterArmature|Punch_Left")
+          // lives on `(a.resource as pc.AnimTrack).name`!
+          const getClipName = (a: pc.Asset): string => {
+            const track = a.resource as pc.AnimTrack | null | undefined;
+            const raw = (track && track.name) || a.name || '';
+            return raw.replace(/^.*\|/, '').trim();
+          };
           const findClip = (patterns: RegExp[]): pc.Asset | undefined => {
             for (const re of patterns) {
-              const found = animAssets.find((a) => re.test(cleanClipName(a.name)));
+              const found = animAssets.find((a) => re.test(getClipName(a)));
               if (found) return found;
             }
             return undefined;
           };
 
-          // Strictly match calm standing Idle (NEVER Death / Idle_Gun_Shoot / Idle_Sword!)
+          // Strictly match calm standing Idle (NEVER Death / Gun_Shoot!)
           const idleAsset =
-            findClip([/^idle_neutral$/i, /^idle$/i, /^stand$/i, /^breathing_idle$/i]) ||
+            findClip([/^idle_?neutral$/i, /^idle$/i, /^stand$/i, /^breathing_idle$/i]) ||
             findClip([/^walk$/i]) ||
-            animAssets[0];
+            animAssets.find((a) => !/death|die|gun|shoot|hit/i.test(getClipName(a)));
+          const walkAsset = findClip([/^walk$/i, /^walking$/i, /walk(?!_?back)/i]);
           const runAsset = findClip([/^run$/i, /^sprint$/i, /^jog$/i]);
-          const walkAsset = findClip([/^walk$/i, /^walking$/i, /walk(?!_?back)/i]) || runAsset || idleAsset;
 
           const entries: Array<{ key: CharacterAnimKey; asset: pc.Asset | undefined; loop: boolean }> = [
             { key: 'idle', asset: idleAsset, loop: true },
-            { key: 'walk', asset: walkAsset, loop: true },
-            { key: 'run', asset: runAsset || walkAsset, loop: true },
+            { key: 'walk', asset: walkAsset || runAsset || idleAsset, loop: true },
+            { key: 'run', asset: runAsset || walkAsset || idleAsset, loop: true },
             { key: 'runBack', asset: findClip([/^run_?back$/i, /^walk_?back$/i]), loop: true },
             { key: 'runLeft', asset: findClip([/^run_?left$/i, /strafe_?left/i]), loop: true },
             { key: 'runRight', asset: findClip([/^run_?right$/i, /strafe_?right/i]), loop: true },
@@ -691,11 +695,7 @@ export class PlayableCharacter {
             { key: 'kickLeft', asset: findClip([/^kick_?left$/i, /left_?kick/i, /^kick$/i]), loop: false },
             { key: 'kickRight', asset: findClip([/^kick_?right$/i, /right_?kick/i, /^kick$/i]), loop: false },
             { key: 'roll', asset: findClip([/^roll$/i, /dodge_?roll/i]), loop: false },
-            { key: 'gunIdle', asset: findClip([/^idle_?gun_?pointing$/i, /^idle_?gun$/i]), loop: true },
-            { key: 'gunShoot', asset: findClip([/^gun_?shoot$/i, /^idle_?gun_?shoot$/i, /^shoot$/i]), loop: false },
-            { key: 'interact', asset: findClip([/^interact$/i, /^pickup$/i, /^wave$/i]), loop: false },
-            { key: 'hit', asset: findClip([/^hit_?rec[ei]{2}ve$/i, /^hit_?rec[ei]{2}ve_2$/i, /^hit_?reaction$/i]), loop: false },
-            { key: 'death', asset: findClip([/^death$/i, /^die2?$/i]), loop: false },
+            { key: 'interact', asset: findClip([/^interact$/i, /^wave$/i, /^pickup$/i]), loop: false },
           ];
 
           const validEntries = entries.filter((e) => Boolean(e.asset?.resource));
@@ -819,13 +819,6 @@ export class PlayableCharacter {
     }
   }
 
-  public triggerShoot(): void {
-    this.shootTimer = this.shootDuration;
-    if (this.usesEmbeddedAnim && this.animNames.gunShoot) {
-      this.switchClip('gunShoot', 1.3, true);
-    }
-  }
-
   public triggerInteract(): void {
     this.interactTimer = this.interactDuration;
     if (this.usesEmbeddedAnim && this.animNames.interact) {
@@ -867,7 +860,6 @@ export class PlayableCharacter {
     if (this.punchTimer > 0) this.punchTimer = Math.max(0, this.punchTimer - dt);
     if (this.kickTimer > 0) this.kickTimer = Math.max(0, this.kickTimer - dt);
     if (this.rollTimer > 0) this.rollTimer = Math.max(0, this.rollTimer - dt);
-    if (this.shootTimer > 0) this.shootTimer = Math.max(0, this.shootTimer - dt);
     if (this.interactTimer > 0) this.interactTimer = Math.max(0, this.interactTimer - dt);
 
     const moving = moveSpeed > 0.18;
@@ -892,10 +884,6 @@ export class PlayableCharacter {
         return;
       }
 
-      if (this.shootTimer > 0 && this.animNames.gunShoot) {
-        this.switchClip('gunShoot', 1.3, false);
-        return;
-      }
       if (this.kickTimer > 0) {
         const kClip: CharacterAnimKey = this.kickFootRight ? 'kickRight' : 'kickLeft';
         if (this.animNames[kClip]) {
@@ -999,18 +987,6 @@ export class PlayableCharacter {
 
     let torsoYaw = s * 7 * amp;
     let torsoPitch = moving ? (running ? -10 : -4.5) * amp : 0;
-
-    if (this.shootTimer > 0) {
-      const recoil = Math.sin((this.shootTimer / this.shootDuration) * Math.PI) * 24;
-      rArmPitch = 84 + recoil;
-      lArmPitch = 78 + recoil * 0.7;
-      rArmYaw = 10;
-      lArmYaw = -22;
-      rElbow = 10 + recoil * 0.4;
-      lElbow = 36;
-      torsoYaw = -12;
-      torsoPitch += recoil * 0.25;
-    }
 
     if (this.punchTimer > 0) {
       const t = 1 - this.punchTimer / this.punchDuration;

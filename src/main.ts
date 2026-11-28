@@ -1,4 +1,5 @@
 import './styles.css';
+import { initStartupLottie, LottiePlayerController } from './lottieLoader';
 import { ControlState, HudTelemetry, PlayCanvasCarGame } from './playcanvas/engine';
 
 const canvas = document.getElementById('game-canvas') as HTMLCanvasElement | null;
@@ -7,13 +8,27 @@ if (!canvas) {
 }
 
 const preloaderEl = document.getElementById('preloader')!;
-const preloaderStatusEl = document.getElementById('preloader-status')!;
-const preloaderFillEl = document.getElementById('preloader-fill')!;
+const preloaderLottieEl = document.getElementById('preloader-lottie')!;
+const preloaderFallbackEl = document.getElementById('preloader-fallback');
 const contextLostEl = document.getElementById('context-lost')!;
 const reloadBtn = document.getElementById('btn-reload-gl')!;
 
-const modeDotEl = document.getElementById('hud-mode-dot')!;
-const carNameEl = document.getElementById('hud-car-name')!;
+const bootStartedAt = performance.now();
+let lottieCtrl: LottiePlayerController | null = null;
+const lottieInitPromise = initStartupLottie(preloaderLottieEl, preloaderFallbackEl)
+  .then((ctrl) => {
+    lottieCtrl = ctrl;
+    const statusEl = document.getElementById('lottie-status');
+    if (statusEl && ctrl.hasCustomFile) {
+      statusEl.textContent = 'Active: loading.lottie (plays on startup)';
+    }
+    return ctrl;
+  })
+  .catch((err) => {
+    console.warn('[Lottie] Startup animation init warning:', err);
+    return null;
+  });
+
 const speedValEl = document.getElementById('speed-val')!;
 const gearEl = document.getElementById('speed-gear')!;
 const rpmFillEl = document.getElementById('rpm-fill')!;
@@ -54,9 +69,12 @@ const btnImportTashkent = document.getElementById('btn-import-tashkent')!;
 const fileInputTashkent = document.getElementById('file-input-tashkent') as HTMLInputElement;
 const btnImportRegiston = document.getElementById('btn-import-registon')!;
 const fileInputRegiston = document.getElementById('file-input-registon') as HTMLInputElement;
+const btnImportLottie = document.getElementById('btn-import-lottie')!;
+const fileInputLottie = document.getElementById('file-input-lottie') as HTMLInputElement;
 const charStatusEl = document.getElementById('char-status')!;
 const tashkentStatusEl = document.getElementById('tashkent-status')!;
 const registonStatusEl = document.getElementById('registon-status')!;
+const lottieStatusEl = document.getElementById('lottie-status')!;
 
 let lastCarsSignature = '';
 
@@ -120,8 +138,6 @@ function renderGarageList(t: HudTelemetry, game: PlayCanvasCarGame): void {
 
 function syncHud(t: HudTelemetry, game: PlayCanvasCarGame): void {
   const isFoot = t.playerMode === 'foot';
-  modeDotEl.classList.toggle('foot', isFoot);
-  carNameEl.textContent = isFoot ? t.characterLabel : t.activeCarName;
   speedValEl.textContent = String(t.speedKmh);
   gearEl.textContent = t.gear;
   rpmFillEl.style.width = `${Math.round(t.rpmNorm * 100)}%`;
@@ -154,7 +170,7 @@ function syncHud(t: HudTelemetry, game: PlayCanvasCarGame): void {
 
   // World & Character status
   charStatusEl.textContent = t.isCustomCharacter
-    ? `Loaded: ${t.characterLabel} (Punch, Kick, Roll, Shoot, Interact)`
+    ? `Loaded: ${t.characterLabel} (Walk, Run, Punch, Kick, Roll, Interact)`
     : 'Realistic Human (drop models/character.glb or Load below)';
   tashkentStatusEl.textContent = t.isCustomTashkent
     ? 'Loaded: tashkent.glb · Central Plaza (0, 29)'
@@ -167,13 +183,20 @@ function syncHud(t: HudTelemetry, game: PlayCanvasCarGame): void {
 }
 
 const game = new PlayCanvasCarGame(canvas, {
-  onLoadProgress(label, pct) {
-    preloaderStatusEl.textContent = label;
-    preloaderFillEl.style.width = `${Math.max(8, Math.min(100, pct))}%`;
+  onLoadProgress() {
+    // loading.lottie plays cleanly until the 3D scene is ready
   },
   onReady(telemetry) {
     syncHud(telemetry, game);
-    preloaderEl.classList.add('hidden');
+    void lottieInitPromise.then((ctrl) => {
+      const elapsed = performance.now() - bootStartedAt;
+      const minShowMs = ctrl?.hasCustomFile ? 1200 : 250;
+      const waitMs = Math.max(0, minShowMs - elapsed);
+      window.setTimeout(() => {
+        preloaderEl.classList.add('fade-out');
+        window.setTimeout(() => preloaderEl.classList.add('hidden'), 440);
+      }, waitMs);
+    });
   },
   onTelemetry(telemetry) {
     syncHud(telemetry, game);
@@ -268,7 +291,34 @@ fileInputRegiston.addEventListener('change', async () => {
     await game.importRegistonGlb(file);
     garageBackdrop.classList.add('hidden');
   } finally {
-    btnImportRegiston.textContent = '+ Load registon_opt.glb';
+    btnImportRegiston.textContent = '+ Load registan.glb';
+  }
+});
+
+btnImportLottie.addEventListener('click', () => fileInputLottie.click());
+fileInputLottie.addEventListener('change', async () => {
+  const file = fileInputLottie.files?.[0];
+  fileInputLottie.value = '';
+  if (!file) return;
+  btnImportLottie.textContent = 'Loading…';
+  try {
+    const ctrl = lottieCtrl ?? (await lottieInitPromise);
+    if (ctrl) {
+      await ctrl.loadFromFile(file);
+      lottieStatusEl.textContent = `Active: ${file.name} (saved for startup)`;
+      garageBackdrop.classList.add('hidden');
+      // Play a quick live startup preview so the user sees their loading.lottie immediately!
+      preloaderEl.classList.remove('hidden', 'fade-out');
+      window.setTimeout(() => {
+        preloaderEl.classList.add('fade-out');
+        window.setTimeout(() => preloaderEl.classList.add('hidden'), 440);
+      }, 1800);
+    }
+  } catch (err) {
+    console.warn('Failed to load loading.lottie:', err);
+    lottieStatusEl.textContent = 'Invalid .lottie / .json file';
+  } finally {
+    btnImportLottie.textContent = '+ Load loading.lottie';
   }
 });
 
@@ -337,12 +387,6 @@ document.getElementById('touch-roll')?.addEventListener('pointerdown', (e) => {
   game.triggerRoll();
 });
 
-document.getElementById('touch-shoot')?.addEventListener('pointerdown', (e) => {
-  e.preventDefault();
-  e.stopPropagation();
-  game.triggerShoot();
-});
-
 document.getElementById('touch-interact')?.addEventListener('pointerdown', (e) => {
   e.preventDefault();
   e.stopPropagation();
@@ -403,5 +447,4 @@ document.getElementById('touch-interact')?.addEventListener('pointerdown', (e) =
 
 game.init().catch((err) => {
   console.error('[PlayCanvasCarGame] Init failed:', err);
-  preloaderStatusEl.textContent = 'Failed to initialize 3D engine';
 });

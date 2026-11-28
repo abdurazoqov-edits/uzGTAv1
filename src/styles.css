@@ -31,7 +31,7 @@ body {
   display: none !important;
 }
 
-/* Preloader */
+/* Startup Lottie Loading Screen */
 .preloader {
   position: fixed;
   inset: 0;
@@ -39,47 +39,41 @@ body {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: radial-gradient(circle at 50% 35%, rgba(18, 30, 56, 0.94), rgba(7, 11, 20, 0.98));
-  transition: opacity 0.35s ease;
+  background: radial-gradient(circle at 50% 45%, #111b30 0%, #070b14 100%);
+  transition: opacity 0.42s ease;
 }
 
-.preloader-card {
-  width: min(340px, 86vw);
-  padding: 22px 24px;
-  border-radius: 18px;
-  background: rgba(12, 18, 32, 0.65);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  backdrop-filter: blur(16px);
-  text-align: center;
+.preloader.fade-out {
+  opacity: 0;
+  pointer-events: none;
 }
 
-.preloader-title {
-  font-size: 13px;
-  font-weight: 800;
-  letter-spacing: 0.14em;
-  color: #eef5ff;
-  margin-bottom: 10px;
+.preloader-lottie {
+  width: min(340px, 76vw);
+  height: min(340px, 76vw);
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
-.preloader-status {
-  font-size: 12px;
-  color: rgba(215, 228, 248, 0.8);
-  margin-bottom: 14px;
+.preloader-lottie svg {
+  width: 100% !important;
+  height: 100% !important;
 }
 
-.preloader-bar {
-  height: 5px;
-  border-radius: 99px;
-  background: rgba(255, 255, 255, 0.12);
-  overflow: hidden;
+.preloader-ring {
+  width: 56px;
+  height: 56px;
+  border-radius: 50%;
+  border: 3px solid rgba(255, 255, 255, 0.14);
+  border-top-color: #38bdf8;
+  animation: lottie-fallback-spin 0.85s linear infinite;
 }
 
-.preloader-fill {
-  height: 100%;
-  width: 12%;
-  border-radius: 99px;
-  background: linear-gradient(90deg, #38bdf8, #f59e0b);
-  transition: width 0.22s ease;
+@keyframes lottie-fallback-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 /* Context Lost */
@@ -125,7 +119,7 @@ body {
 .hud-top {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   gap: 8px;
 }
 

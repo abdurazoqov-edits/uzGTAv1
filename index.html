@@ -21,13 +21,10 @@
   <body>
     <canvas id="game-canvas"></canvas>
 
-    <!-- Minimal Fullscreen Preloader -->
+    <!-- Startup Lottie Loading Screen (plays public/loading.lottie or models/loading.lottie) -->
     <div id="preloader" class="preloader">
-      <div class="preloader-card">
-        <div class="preloader-title">PELICAN CAMPUS · TASHKENT PLAZA</div>
-        <div id="preloader-status" class="preloader-status">Initializing HDR 3D Engine…</div>
-        <div class="preloader-bar"><div id="preloader-fill" class="preloader-fill"></div></div>
-      </div>
+      <div id="preloader-lottie" class="preloader-lottie hidden"></div>
+      <div id="preloader-fallback" class="preloader-ring" aria-label="Loading"></div>
     </div>
 
     <!-- WebGL Context Recovery Banner -->
@@ -42,12 +39,6 @@
     <div id="hud" class="hud">
       <!-- Top Bar (Minimal, Transparent Glass) -->
       <div class="hud-top">
-        <div class="hud-left-cluster">
-          <div class="hud-glass-chip">
-            <span id="hud-mode-dot" class="mode-dot"></span>
-            <span id="hud-car-name" class="hud-title-text">Cobalt</span>
-          </div>
-        </div>
 
         <div class="hud-right-cluster">
           <button id="btn-garage" type="button" class="glass-btn accent" title="Garage & Models">
@@ -159,10 +150,6 @@
               <span class="gt-cap">HIT</span>
             </button>
 
-            <button id="touch-shoot" type="button" class="gt-btn gt-circle gt-shoot foot-only hidden" aria-label="Shoot (G)" title="Shoot (G / Right-Click)">
-              <span class="gt-cap">FIRE</span>
-            </button>
-
             <button id="touch-sprint" type="button" class="gt-btn gt-circle gt-nitro foot-only hidden" aria-label="Sprint (Shift)" title="Run (Shift)">
               <span class="gt-cap">RUN</span>
             </button>
@@ -226,12 +213,21 @@
           </div>
 
           <div class="world-card">
-            <div class="world-card-title">Registon Square (models/registon_opt.glb)</div>
+            <div class="world-card-title">Registon Square (models/registan.glb)</div>
             <div id="registon-status" class="world-card-sub">Samarqand 2027 Monument · Mountain Front</div>
             <div class="world-card-actions">
-              <button id="btn-import-registon" type="button" class="car-mini-btn drive">+ Load registon_opt.glb</button>
+              <button id="btn-import-registon" type="button" class="car-mini-btn drive">+ Load registan.glb</button>
             </div>
             <input id="file-input-registon" type="file" accept=".glb,.gltf" class="hidden" />
+          </div>
+
+          <div class="world-card">
+            <div class="world-card-title">Loading Animation (loading.lottie)</div>
+            <div id="lottie-status" class="world-card-sub">Drop public/loading.lottie or load directly below</div>
+            <div class="world-card-actions">
+              <button id="btn-import-lottie" type="button" class="car-mini-btn drive">+ Load loading.lottie</button>
+            </div>
+            <input id="file-input-lottie" type="file" accept=".lottie,.json" class="hidden" />
           </div>
         </div>
       </div>

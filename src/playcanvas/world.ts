@@ -838,14 +838,66 @@ function computeRobustGroundY(root: pc.Entity, bounds: pc.BoundingBox): number {
 }
 
 /**
- * Dedicated material tuner for Registon Square (registon_opt.glb):
- * - Disables blue distance fog & blue HDR skybox reflection that turn sandstone walls blue-gray
- * - Preserves authentic textured sandstone, terracotta & turquoise domes with warm indirect daylight bounce
- * - Disables floating shadow cast artifacts from photogrammetry edge skirts
+ * GPU-native PlayCanvas GLSL shader chunk for Registon Square (registan.glb / registon_opt.glb):
+ * - Runs directly on the GPU for every pixel (works 100% even when WebP ImageBitmaps are released from CPU!)
+ * - Sharpens distant masonry with -0.65 mipmap LOD bias + 16x anisotropy
+ * - Strips washed-out atmospheric photogrammetry haze & deepens arch/portal contrast
+ * - Richly saturates golden Samarkand brick, glowing turquoise domes & emerald courtyard trees
  */
-function tuneRegistonMaterials(entity: pc.Entity): void {
+const REGISTON_VIVID_EMISSIVE_PS = `
+#ifndef MESH_COLOR
+  uniform vec3 material_emissive;
+#endif
+uniform float material_emissiveIntensity;
+void getEmission() {
+  #ifdef MESH_COLOR
+    dEmission = mesh_color.rgb * material_emissiveIntensity;
+  #else
+    dEmission = material_emissive * material_emissiveIntensity;
+  #endif
+  #ifdef STD_EMISSIVE_TEXTURE
+    vec3 c = {STD_EMISSIVE_TEXTURE_DECODE}(texture2DBias({STD_EMISSIVE_TEXTURE_NAME}, {STD_EMISSIVE_TEXTURE_UV}, -0.65)).{STD_EMISSIVE_TEXTURE_CHANNEL};
+    // 1. Dehaze pale photogrammetry veil & carve crisp architectural contrast
+    c = max(c - vec3(0.062), vec3(0.0)) * 1.28;
+    c = pow(max(c, vec3(0.0001)), vec3(1.38));
+    // 2. Deep vivid saturation (extra pop on turquoise domes & lush courtyard trees)
+    float lum = dot(c, vec3(0.299, 0.587, 0.114));
+    float turqMask = smoothstep(0.0, 0.075, min(c.b, c.g) - c.r);
+    float greenMask = smoothstep(0.0, 0.055, c.g - max(c.r, c.b) * 0.96) * (1.0 - turqMask);
+    float sat = 2.15 + turqMask * 0.72 + greenMask * 0.50;
+    c = max(mix(vec3(lum), c, sat), vec3(0.0));
+    // 3. Rich Samarkand sunlit golden sandstone, vibrant azure-turquoise domes & emerald foliage
+    vec3 warmBrick = vec3(1.12, 0.97, 0.80);
+    vec3 vividTurq = vec3(0.56, 1.14, 1.44);
+    vec3 lushLeaf  = vec3(0.68, 1.18, 0.60);
+    vec3 tint = mix(warmBrick, vividTurq, turqMask);
+    tint = mix(tint, lushLeaf, greenMask);
+    dEmission *= c * tint;
+  #endif
+  #ifdef STD_EMISSIVE_VERTEX
+    dEmission *= saturate(vVertexColor.{STD_EMISSIVE_VERTEX_CHANNEL});
+  #endif
+}
+`;
+
+function sharpenRegistonSampler(device: pc.GraphicsDevice, tex: pc.Texture | null | undefined): void {
+  if (!tex) return;
+  tex.anisotropy = Math.min(16, device.maxAnisotropy || 8);
+  tex.minFilter = pc.FILTER_LINEAR_MIPMAP_LINEAR;
+  tex.magFilter = pc.FILTER_LINEAR;
+  tex.mipmaps = true;
+}
+
+/**
+ * Dedicated material tuner for Registon Square (registan.glb / registon_opt.glb):
+ * - Preserves KHR_materials_unlit photogrammetry textures (PlayCanvas stores baseColorTexture in mat.emissiveMap!)
+ * - Applies GPU-native vivid Samarkand color grading + -0.65 sharp LOD bias + 16x anisotropy
+ * - Disables blue distance fog & skybox reflection so Registon stays crisp & rich from every distance
+ */
+function tuneRegistonMaterials(entity: pc.Entity, device: pc.GraphicsDevice): void {
   const comps = entity.findComponents('render') as pc.RenderComponent[];
   const fixedMats = new Set<pc.Material>();
+
   for (const rc of comps) {
     rc.castShadows = false;
     rc.receiveShadows = false;
@@ -857,25 +909,35 @@ function tuneRegistonMaterials(entity: pc.Entity): void {
       mat.useFog = false;
       mat.useSkybox = false;
       mat.envAtlas = null;
-      mat.useMetalness = true;
-      mat.metalness = 0.0;
-      mat.gloss = 0.14;
 
-      if (mat.diffuseMap) {
-        mat.diffuse.set(1.0, 0.98, 0.94);
-        // Gentle warm indirect daylight using the model's own real texture so shadowed facades stay rich sandstone instead of blue-gray
+      // Case 1: KHR_materials_unlit photogrammetry (e.g. registan.glb) — PlayCanvas puts textures in mat.emissiveMap!
+      if (!mat.useLighting || mat.emissiveMap) {
+        sharpenRegistonSampler(device, mat.emissiveMap);
+        sharpenRegistonSampler(device, mat.diffuseMap);
+        mat.useLighting = false;
+        mat.emissive.set(1.0, 0.98, 0.94);
+        mat.emissiveIntensity = 0.94;
+        mat.diffuse.set(1, 1, 1);
+        mat.getShaderChunks(pc.SHADERLANGUAGE_GLSL).set('emissivePS', REGISTON_VIVID_EMISSIVE_PS);
+      } else if (mat.diffuseMap) {
+        // Case 2: Standard PBR textured Registon GLB
+        sharpenRegistonSampler(device, mat.diffuseMap);
+        mat.useLighting = false;
         mat.emissiveMap = mat.diffuseMap;
-        mat.emissive.set(0.54, 0.50, 0.44);
-        mat.emissiveIntensity = 0.62;
+        mat.diffuseMap = null;
+        mat.emissive.set(1.0, 0.98, 0.94);
+        mat.emissiveIntensity = 0.94;
+        mat.getShaderChunks(pc.SHADERLANGUAGE_GLSL).set('emissivePS', REGISTON_VIVID_EMISSIVE_PS);
       } else {
-        // Warm up untextured surfaces so they never look washed-out blue
+        // Case 3: Untextured sandstone fallback
+        mat.useMetalness = true;
+        mat.metalness = 0.0;
+        mat.gloss = 0.16;
         mat.diffuse.set(
-          Math.min(1, mat.diffuse.r * 1.05 + 0.04),
-          Math.min(1, mat.diffuse.g * 1.0 + 0.02),
-          Math.max(0.15, mat.diffuse.b * 0.88)
+          Math.min(1, mat.diffuse.r * 1.08 + 0.05),
+          Math.min(1, mat.diffuse.g * 0.98 + 0.02),
+          Math.max(0.12, mat.diffuse.b * 0.82)
         );
-        mat.emissive.set(0.12, 0.10, 0.08);
-        mat.emissiveIntensity = 0.35;
       }
       mat.update();
     }
@@ -1026,8 +1088,8 @@ export function buildPlayCanvasOpenWorld(app: pc.Application, isMobile: boolean)
   const animatedWaters: pc.StandardMaterial[] = [];
 
   const TASHKENT_CENTER = { x: 0, z: 29 };
-  // Grand Registon Square right in front of the towering NW Santa Cruz mountains (~20% map footprint!)
-  const REGISTON_CENTER = { x: -158, z: -156 };
+  // Colossal 1:1 Monumental Registon Square right in front of the NW Santa Cruz mountains!
+  const REGISTON_CENTER = { x: -178, z: -176 };
 
   // 1. Expansive Campus Lawn Terrain Plane
   const grassMat = createGrassMaterial(device);
@@ -1316,28 +1378,16 @@ export function buildPlayCanvasOpenWorld(app: pc.Application, isMobile: boolean)
   registonHolder.setLocalEulerAngles(0, 32, 0);
   root.addChild(registonHolder);
 
-  // Flush architectural sandstone plaza apron directly on the ground under Registon so it blends seamlessly with zero air gap!
-  const registonGroundApron = new pc.Entity('Registon_Ground_Apron');
-  registonGroundApron.setLocalPosition(0, 0.03, 0);
-  registonGroundApron.setLocalScale(106, 0.06, 92);
-  registonGroundApron.addComponent('render', {
-    type: 'box',
-    material: plazaPaverMat,
-    castShadows: false,
-    receiveShadows: true,
-  });
-  registonHolder.addChild(registonGroundApron);
-
   let activeRegistonModel: pc.Entity = buildArchitecturalRegistonSquare(device);
   let customRegistonLoaded = false;
   registonHolder.addChild(activeRegistonModel);
 
   // SOLID IMPASSABLE PERIMETER COLLIDER — neither cars nor player can enter inside Registon!
   colliders.push({
-    minX: REGISTON_CENTER.x - 52,
-    maxX: REGISTON_CENTER.x + 50,
-    minZ: REGISTON_CENTER.z - 48,
-    maxZ: REGISTON_CENTER.z + 44,
+    minX: REGISTON_CENTER.x - 94,
+    maxX: REGISTON_CENTER.x + 88,
+    minZ: REGISTON_CENTER.z - 88,
+    maxZ: REGISTON_CENTER.z + 78,
   });
 
   // Full Dense Mountain View Campus Building Plan (16 real GLB architectural buildings — clear view to Registon!)
@@ -1458,22 +1508,22 @@ export function buildPlayCanvasOpenWorld(app: pc.Application, isMobile: boolean)
       const bounds = computeEntityBounds(wrapper);
       if (bounds) {
         const maxSpan = Math.max(0.5, bounds.halfExtents.x * 2, bounds.halfExtents.z * 2);
-        // Scale grandly to 102m wide (~20% of active map footprint!)
-        const sc = 102.0 / maxSpan;
-        ent.setLocalScale(sc, sc, sc);
+        // Scale monumentally to 255m wide with 1.62x vertical heroic scale so Registon's minarets tower ~39m tall!
+        const sc = 255.0 / maxSpan;
+        ent.setLocalScale(sc, sc * 1.62, sc);
 
         const scaled = computeEntityBounds(wrapper);
         if (scaled) {
-          // Detect true plaza floor Y (ignoring stray hanging tree-roots/skirt vertices) and seat firmly INTO ground!
+          // Detect true courtyard floor Y and seat photogrammetry outer skirts cleanly flush into the lawn!
           const groundY = computeRobustGroundY(wrapper, scaled);
-          ent.setLocalPosition(-scaled.center.x, -groundY - 0.35, -scaled.center.z);
+          ent.setLocalPosition(-scaled.center.x, -groundY - 0.85, -scaled.center.z);
         }
       }
 
       app.root.removeChild(wrapper);
       registonHolder.addChild(wrapper);
 
-      tuneRegistonMaterials(wrapper);
+      tuneRegistonMaterials(wrapper, device);
       activeRegistonModel.destroy();
       activeRegistonModel = wrapper;
       customRegistonLoaded = true;
@@ -1965,6 +2015,51 @@ export function buildPlayCanvasOpenWorld(app: pc.Application, isMobile: boolean)
           }
         }
       }
+
+      // LUSH 3D SWAYING GARDEN GROVE FRAMING REGISTON'S OUTER FLANKS (replaces/masks blobby photogrammetry trees
+      // on the left, right, and rear edges while keeping the iconic 3-Madrasa front facade & turquoise domes 100% open!)
+      const registonGardenTrees: Array<{ type: 'oak' | 'redwood'; lx: number; lz: number; s: number; yaw: number }> = [
+        // Right flank (masks the big melted photogrammetry tree mound on the right edge of Registon!)
+        { type: 'oak', lx: 84, lz: 72, s: 1.85, yaw: 20 },
+        { type: 'oak', lx: 102, lz: 58, s: 2.05, yaw: 110 },
+        { type: 'redwood', lx: 118, lz: 42, s: 1.75, yaw: 45 },
+        { type: 'oak', lx: 128, lz: 22, s: 1.98, yaw: 200 },
+        { type: 'oak', lx: 108, lz: 28, s: 1.82, yaw: 75 },
+        { type: 'redwood', lx: 126, lz: -4, s: 1.85, yaw: 145 },
+        { type: 'oak', lx: 120, lz: -32, s: 1.92, yaw: 260 },
+        { type: 'redwood', lx: 112, lz: -64, s: 1.78, yaw: 15 },
+        // Left flank (masks left photogrammetry edge trees naturally)
+        { type: 'oak', lx: -94, lz: 66, s: 1.80, yaw: 35 },
+        { type: 'oak', lx: -112, lz: 46, s: 1.96, yaw: 140 },
+        { type: 'redwood', lx: -124, lz: 18, s: 1.72, yaw: 225 },
+        { type: 'oak', lx: -126, lz: -16, s: 1.88, yaw: 80 },
+        { type: 'redwood', lx: -118, lz: -48, s: 1.76, yaw: 190 },
+        { type: 'oak', lx: -104, lz: -76, s: 1.85, yaw: 300 },
+        // Scenic rear mountain-transition grove behind Registon
+        { type: 'redwood', lx: -72, lz: -108, s: 1.88, yaw: 40 },
+        { type: 'redwood', lx: -28, lz: -114, s: 1.95, yaw: 125 },
+        { type: 'redwood', lx: 28, lz: -114, s: 1.92, yaw: 215 },
+        { type: 'redwood', lx: 74, lz: -106, s: 1.84, yaw: 310 },
+      ];
+
+      for (const gt of registonGardenTrees) {
+        const pat = gt.type === 'redwood' ? /^Tree_CoastRedwood_V4$/i : /^Tree_CoastLiveOak_V4$/i;
+        const proto = findChildByPattern(treesScene, pat);
+        if (!proto) continue;
+        const clone = proto.clone() as pc.Entity;
+        clone.setLocalPosition(gt.lx, 0, gt.lz);
+        clone.setLocalEulerAngles(0, gt.yaw, 0);
+        clone.setLocalScale(gt.s, gt.s, gt.s);
+        tuneWorldEntityMaterials(clone, false, true);
+        registonHolder.addChild(clone);
+        const crown = findChildByPattern(clone, /FoliageCrown/i);
+        if (crown) {
+          registerSwayingNode(crown, gt.type === 'redwood' ? 1.55 : 2.1, 1.0 + (swayingFoliage.length % 5) * 0.14);
+        } else {
+          registerSwayingNode(clone, 1.35, 1.05);
+        }
+      }
+
       treesScene.destroy();
     }
 
