@@ -141,6 +141,15 @@ export async function initStartupLottie(
   let activeAnim: AnimationItem | null = null;
   let hasCustomFile = false;
 
+  const syncSvgAspect = () => {
+    const svg = container.querySelector('svg');
+    if (!svg) return;
+    const isLandscape = window.innerWidth >= window.innerHeight * 0.95;
+    svg.setAttribute('preserveAspectRatio', isLandscape ? 'xMidYMid slice' : 'xMidYMid meet');
+  };
+
+  window.addEventListener('resize', syncSvgAspect);
+
   const mountAnimationData = (data: Record<string, unknown>) => {
     if (activeAnim) {
       activeAnim.destroy();
@@ -149,13 +158,18 @@ export async function initStartupLottie(
     container.innerHTML = '';
     fallbackEl?.classList.add('hidden');
     container.classList.remove('hidden');
+    const isLandscape = window.innerWidth >= window.innerHeight * 0.95;
     activeAnim = lottie.loadAnimation({
       container,
       renderer: 'svg',
       loop: true,
       autoplay: true,
       animationData: data,
+      rendererSettings: {
+        preserveAspectRatio: isLandscape ? 'xMidYMid slice' : 'xMidYMid meet',
+      },
     });
+    syncSvgAspect();
     hasCustomFile = true;
   };
 
@@ -214,6 +228,7 @@ export async function initStartupLottie(
     mountAnimationData,
     loadFromFile,
     destroy() {
+      window.removeEventListener('resize', syncSvgAspect);
       if (activeAnim) {
         activeAnim.destroy();
         activeAnim = null;

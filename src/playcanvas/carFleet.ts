@@ -85,6 +85,7 @@ const PARKING_BAYS: Array<{ x: number; z: number; yaw: number }> = [
 
 const HELPER_MESH_RE = /colmesh|collision_?mesh|shadow_?plane|hitbox/i;
 const WHEEL_NAME_RE = /wheel|tire|tyre|rim|hub|roue|rad|rueda|ko.?l|g.?ildirak|balon|shina|brake|disc/i;
+const NON_WHEEL_MESH_RE = /light|lamp|glass|window|windshield|headlight|taillight|mirror|wiper|grille|badge|seat|dash|interior/i;
 const FRONT_NAME_RE = /front|fl|fr|_f_|_f$|перед|old/i;
 
 function createShadowPlaneTexture(device: pc.GraphicsDevice): pc.Texture {
@@ -428,8 +429,18 @@ function extractMergedFourCornerWheels(
 
   for (const rc of renderComps) {
     if (!rc.enabled || !rc.entity.enabled) continue;
+    const entName = rc.entity.name || '';
+    if (NON_WHEEL_MESH_RE.test(entName)) continue;
+
     for (const mi of rc.meshInstances) {
       if (!mi.visible || mi.instancingData || !mi.mesh || !mi.material) continue;
+      const matName = mi.material.name || '';
+      if (NON_WHEEL_MESH_RE.test(matName)) continue;
+      if (mi.material instanceof pc.StandardMaterial) {
+        const em = mi.material.emissive;
+        // Never pick glowing headlight / taillight / beacon meshes as wheels!
+        if (em.r + em.g + em.b > 0.25) continue;
+      }
 
       toWrapper.mul2(invWrapper, mi.node.getWorldTransform());
       const posArr: number[] = [];
@@ -479,8 +490,9 @@ function extractMergedFourCornerWheels(
       const spanY = maxY - minY;
       const spanZ = maxZ - minZ;
 
-      const isWheelHeight = minY < 0.28 && maxY < 1.08 && spanY > 0.32 && spanY < 0.95;
-      const isWideSpan = spanX > carWidth * 0.62 && spanZ > carLength * 0.42;
+      // Real tires ALWAYS touch the ground (minY < 0.14m), never float at headlight height!
+      const isWheelHeight = minY < 0.14 && maxY < 1.05 && spanY > 0.36 && spanY < 0.95;
+      const isWideSpan = spanX > carWidth * 0.65 && spanZ > carLength * 0.44;
       const hasCleanGap = midBandVerts / nVerts < 0.06;
       const allFour =
         cornerCount.LF > 16 && cornerCount.RF > 16 && cornerCount.LR > 16 && cornerCount.RR > 16;
@@ -622,6 +634,441 @@ function extractNamedWheelEntities(
         radius: Math.max(0.24, Math.min(0.55, box.halfExtents.y)),
       });
     }
+  }
+
+  return rigs;
+}
+
+/**
+ * Strategy 4: Exact Connected-Component (Mesh Island) Wheel Extractor for monolithic cars (e.g. matiz.glb!)
+ * where the 4 tires & rims were merged into the main car body mesh:
+ * - Builds fast zero-string DSU connected components (0.2mm seam weld) so the car body/fenders stay ONE
+ *   intact shell and can NEVER be torn or spun with the wheels!
+ * - Locates the 4 real round ground-touching tire islands (LF, RF, LR, RR) to get exact sub-mm axle centers & radius
+ * - Extracts ONLY disconnected wheel sub-islands (tire, rim, spokes, hub) strictly contained inside each wheel
+ *   cylinder — zero fender arch or body triangles ever detached!
+ */
+function extractEmbeddedBodyWheels(
+  device: pc.GraphicsDevice,
+  wrapper: pc.Entity,
+  renderComps: pc.RenderComponent[],
+  carWidth: number,
+  carLength: number
+): WheelRig[] {
+  const invWrapper = wrapper.getWorldTransform().clone().invert();
+  const toWrapper = new pc.Mat4();
+
+  // Locate the main monolithic body mesh that reaches the ground
+  let targetMi: pc.MeshInstance | null = null;
+  let targetToWrapper: pc.Mat4 | null = null;
+  let maxVerts = 0;
+
+  for (const rc of renderComps) {
+    if (!rc.enabled || !rc.entity.enabled) continue;
+    if (NON_WHEEL_MESH_RE.test(rc.entity.name || '')) continue;
+    for (const mi of rc.meshInstances) {
+      if (!mi.visible || mi.instancingData || !mi.mesh || !mi.material) continue;
+      if (NON_WHEEL_MESH_RE.test(mi.material.name || '')) continue;
+      const vc = mi.mesh.vertexBuffer?.numVertices ?? 0;
+      if (vc > maxVerts && vc >= 1200) {
+        maxVerts = vc;
+        targetMi = mi;
+        toWrapper.mul2(invWrapper, mi.node.getWorldTransform());
+        targetToWrapper = toWrapper.clone();
+      }
+    }
+  }
+
+  if (!targetMi || !targetToWrapper || !targetMi.mesh || !targetMi.material) return [];
+
+  const srcMesh = targetMi.mesh;
+  const srcMat = targetMi.material;
+  const posArr: number[] = [];
+  const normArr: number[] = [];
+  const uvArr: number[] = [];
+  const idxArr: number[] = [];
+
+  const nVerts = srcMesh.getPositions(posArr);
+  if (nVerts < 1200) return [];
+  const nNorms = srcMesh.getNormals(normArr);
+  const nUvs = srcMesh.getUvs(0, uvArr);
+  const nIdx = srcMesh.getIndices(idxArr);
+
+  // Transform all vertices once into flat wrapper-space Float32Array
+  const m = targetToWrapper.data;
+  const m0 = m[0], m1 = m[1], m2 = m[2];
+  const m4 = m[4], m5 = m[5], m6 = m[6];
+  const m8 = m[8], m9 = m[9], m10 = m[10];
+  const m12 = m[12], m13 = m[13], m14 = m[14];
+
+  const det =
+    m0 * (m5 * m10 - m6 * m9) -
+    m1 * (m4 * m10 - m6 * m8) +
+    m2 * (m4 * m9 - m5 * m8);
+  const flipWinding = det < 0;
+
+  const wPos = new Float32Array(nVerts * 3);
+  const hasNorms = nNorms >= nVerts;
+  const wNorm = hasNorms ? new Float32Array(nVerts * 3) : null;
+
+  // Fast 0.2mm spatial seam welding using exact 48-bit integer keys (zero string allocations!)
+  const vToUnique = new Int32Array(nVerts);
+  const posHash = new Map<number, number>();
+  let uniqueCount = 0;
+
+  for (let i = 0; i < nVerts; i++) {
+    const o = i * 3;
+    const x = posArr[o];
+    const y = posArr[o + 1];
+    const z = posArr[o + 2];
+    const wx = m0 * x + m4 * y + m8 * z + m12;
+    const wy = m1 * x + m5 * y + m9 * z + m13;
+    const wz = m2 * x + m6 * y + m10 * z + m14;
+    wPos[o] = wx;
+    wPos[o + 1] = wy;
+    wPos[o + 2] = wz;
+
+    if (wNorm) {
+      const nx = normArr[o];
+      const ny = normArr[o + 1];
+      const nz = normArr[o + 2];
+      const wnx = m0 * nx + m4 * ny + m8 * nz;
+      const wny = m1 * nx + m5 * ny + m9 * nz;
+      const wnz = m2 * nx + m6 * ny + m10 * nz;
+      const nl = Math.hypot(wnx, wny, wnz) || 1;
+      wNorm[o] = wnx / nl;
+      wNorm[o + 1] = wny / nl;
+      wNorm[o + 2] = wnz / nl;
+    }
+
+    // 0.2mm quantization welds UV/normal split seams on the same tire without ever bridging a 1mm+ fender gap
+    const qx = Math.max(0, Math.min(65535, Math.round(wx * 5000) + 32768));
+    const qy = Math.max(0, Math.min(65535, Math.round(wy * 5000) + 32768));
+    const qz = Math.max(0, Math.min(65535, Math.round(wz * 5000) + 32768));
+    const key = qx + qy * 65536 + qz * 4294967296;
+    let uid = posHash.get(key);
+    if (uid === undefined) {
+      uid = uniqueCount++;
+      posHash.set(key, uid);
+    }
+    vToUnique[i] = uid;
+  }
+  posHash.clear();
+
+  // Disjoint-Set Union over triangle edges to find exact disconnected mesh islands
+  const parent = new Int32Array(uniqueCount);
+  for (let i = 0; i < uniqueCount; i++) parent[i] = i;
+
+  const findRoot = (a: number): number => {
+    let r = a;
+    while (parent[r] !== r) r = parent[r];
+    while (parent[a] !== r) {
+      const next = parent[a];
+      parent[a] = r;
+      a = next;
+    }
+    return r;
+  };
+  const unite = (a: number, b: number): void => {
+    const ra = findRoot(a);
+    const rb = findRoot(b);
+    if (ra !== rb) parent[ra] = rb;
+  };
+
+  const triCount = nIdx > 0 ? Math.floor(nIdx / 3) : Math.floor(nVerts / 3);
+  for (let t = 0; t < triCount; t++) {
+    const i0 = nIdx > 0 ? idxArr[t * 3] : t * 3;
+    const i1 = nIdx > 0 ? idxArr[t * 3 + 1] : t * 3 + 1;
+    const i2 = nIdx > 0 ? idxArr[t * 3 + 2] : t * 3 + 2;
+    const u0 = vToUnique[i0];
+    const u1 = vToUnique[i1];
+    const u2 = vToUnique[i2];
+    unite(u0, u1);
+    unite(u1, u2);
+  }
+
+  // Assign dense component IDs & compute per-island AABB
+  const rootToComp = new Int32Array(uniqueCount).fill(-1);
+  let numComps = 0;
+  const vertComp = new Int32Array(nVerts);
+
+  for (let i = 0; i < nVerts; i++) {
+    const r = findRoot(vToUnique[i]);
+    let cid = rootToComp[r];
+    if (cid === -1) {
+      cid = numComps++;
+      rootToComp[r] = cid;
+    }
+    vertComp[i] = cid;
+  }
+
+  const cMinX = new Float32Array(numComps).fill(Infinity);
+  const cMaxX = new Float32Array(numComps).fill(-Infinity);
+  const cMinY = new Float32Array(numComps).fill(Infinity);
+  const cMaxY = new Float32Array(numComps).fill(-Infinity);
+  const cMinZ = new Float32Array(numComps).fill(Infinity);
+  const cMaxZ = new Float32Array(numComps).fill(-Infinity);
+  const cCount = new Int32Array(numComps);
+
+  for (let i = 0; i < nVerts; i++) {
+    const c = vertComp[i];
+    const o = i * 3;
+    const wx = wPos[o], wy = wPos[o + 1], wz = wPos[o + 2];
+    if (wx < cMinX[c]) cMinX[c] = wx;
+    if (wx > cMaxX[c]) cMaxX[c] = wx;
+    if (wy < cMinY[c]) cMinY[c] = wy;
+    if (wy > cMaxY[c]) cMaxY[c] = wy;
+    if (wz < cMinZ[c]) cMinZ[c] = wz;
+    if (wz > cMaxZ[c]) cMaxZ[c] = wz;
+    cCount[c]++;
+  }
+
+  // Locate the 4 primary ground-touching round outer tire islands (LF=0, RF=1, LR=2, RR=3)
+  const bestTireComp = new Int32Array(4).fill(-1);
+  const bestTireScore = new Float32Array(4);
+  const minWheelX = carWidth * 0.24;
+  const minWheelZ = carLength * 0.14;
+  const maxWheelZ = carLength * 0.46;
+
+  for (let c = 0; c < numComps; c++) {
+    if (cCount[c] < 36) continue;
+    const minY = cMinY[c];
+    if (minY > 0.085) continue; // Outer rubber tire touches ground!
+    const spanX = cMaxX[c] - cMinX[c];
+    const spanY = cMaxY[c] - minY;
+    const spanZ = cMaxZ[c] - cMinZ[c];
+
+    // Tire must be circular in Y-Z (diameter 0.34m..0.88m) and narrow in X (0.05m..0.44m)
+    if (spanY < 0.34 || spanY > 0.88 || spanZ < 0.34 || spanZ > 0.88) continue;
+    if (spanX < 0.05 || spanX > 0.44) continue;
+    if (Math.abs(spanY - spanZ) / Math.max(spanY, spanZ) > 0.24) continue;
+
+    const cx = (cMinX[c] + cMaxX[c]) * 0.5;
+    const cz = (cMinZ[c] + cMaxZ[c]) * 0.5;
+    if (Math.abs(cx) < minWheelX || Math.abs(cz) < minWheelZ || Math.abs(cz) > maxWheelZ) continue;
+
+    const q = (cx >= 0 ? 1 : 0) + (cz >= 0 ? 2 : 0);
+    // Prefer the largest-diameter outer tire touching the ground (so inner rims never shrink wheelR!)
+    const score = Math.max(spanY, spanZ) - minY * 1.5;
+    if (score > bestTireScore[q]) {
+      bestTireScore[q] = score;
+      bestTireComp[q] = c;
+    }
+  }
+
+  if (
+    bestTireComp[0] === -1 ||
+    bestTireComp[1] === -1 ||
+    bestTireComp[2] === -1 ||
+    bestTireComp[3] === -1
+  ) {
+    return [];
+  }
+
+  // Derive sub-millimeter EXACT axle centers & radius directly from the 4 real tire islands!
+  const tireCenterX = [0, 1, 2, 3].map((q) => (cMinX[bestTireComp[q]] + cMaxX[bestTireComp[q]]) * 0.5);
+  const tireCenterY = [0, 1, 2, 3].map((q) => (cMinY[bestTireComp[q]] + cMaxY[bestTireComp[q]]) * 0.5);
+  const tireCenterZ = [0, 1, 2, 3].map((q) => (cMinZ[bestTireComp[q]] + cMaxZ[bestTireComp[q]]) * 0.5);
+  const tireRadii = [0, 1, 2, 3].map((q) => {
+    const c = bestTireComp[q];
+    return Math.max(cMaxY[c] - cMinY[c], cMaxZ[c] - cMinZ[c]) * 0.5;
+  });
+  const tireWidths = [0, 1, 2, 3].map((q) => cMaxX[bestTireComp[q]] - cMinX[bestTireComp[q]]);
+
+  const frontZ = (tireCenterZ[0] + tireCenterZ[1]) * 0.5;
+  const rearZ = (tireCenterZ[2] + tireCenterZ[3]) * 0.5;
+  const wheelY = (tireCenterY[0] + tireCenterY[1] + tireCenterY[2] + tireCenterY[3]) * 0.25;
+  const halfTrack =
+    (Math.abs(tireCenterX[0]) +
+      Math.abs(tireCenterX[1]) +
+      Math.abs(tireCenterX[2]) +
+      Math.abs(tireCenterX[3])) *
+    0.25;
+  const wheelR = (tireRadii[0] + tireRadii[1] + tireRadii[2] + tireRadii[3]) * 0.25;
+  const avgTireW = (tireWidths[0] + tireWidths[1] + tireWidths[2] + tireWidths[3]) * 0.25;
+
+  const centers: Array<{ key: string; x: number; y: number; z: number; isFront: boolean }> = [
+    { key: 'LF', x: -halfTrack, y: wheelY, z: frontZ, isFront: true },
+    { key: 'RF', x: halfTrack, y: wheelY, z: frontZ, isFront: true },
+    { key: 'LR', x: -halfTrack, y: wheelY, z: rearZ, isFront: false },
+    { key: 'RR', x: halfTrack, y: wheelY, z: rearZ, isFront: false },
+  ];
+
+  // Candidate wheel-corner assignment per whole island (4 = body/fenders, 0..3 = LF/RF/LR/RR wheel)
+  const compBucket = new Int8Array(numComps).fill(4);
+  const maxIslandDia = wheelR * 2.22;
+  const maxIslandWidth = Math.max(0.36, avgTireW * 1.48);
+  const minWheelInnerX = halfTrack - avgTireW * 0.85;
+  const maxWheelOuterX = halfTrack + avgTireW * 0.85;
+
+  for (let c = 0; c < numComps; c++) {
+    const spanX = cMaxX[c] - cMinX[c];
+    const spanY = cMaxY[c] - cMinY[c];
+    const spanZ = cMaxZ[c] - cMinZ[c];
+
+    // Any large body shell, fender panel, door, bumper, or chassis is IMMEDIATELY kept intact as body!
+    if (spanX > maxIslandWidth || spanY > maxIslandDia || spanZ > maxIslandDia) continue;
+    if (cMaxY[c] > wheelY + wheelR * 1.12) continue;
+
+    const cx = (cMinX[c] + cMaxX[c]) * 0.5;
+    const cy = (cMinY[c] + cMaxY[c]) * 0.5;
+    const cz = (cMinZ[c] + cMaxZ[c]) * 0.5;
+    const ax = Math.abs(cx);
+    if (ax < minWheelInnerX || ax > maxWheelOuterX) continue;
+
+    const isRight = cx >= 0 ? 1 : 0;
+    const dzF = cz - frontZ;
+    const dzR = cz - rearZ;
+    const dy = cy - wheelY;
+    const distF = Math.hypot(dy, dzF);
+    const distR = Math.hypot(dy, dzR);
+
+    if (distF < wheelR * 0.58 && distF <= distR) {
+      compBucket[c] = isRight; // 0 = LF, 1 = RF
+    } else if (distR < wheelR * 0.58) {
+      compBucket[c] = 2 + isRight; // 2 = LR, 3 = RR
+    }
+  }
+
+  // Exact per-vertex radial verification: reject ANY candidate island that pokes outside the tire cylinder!
+  const compMaxRadSq = new Float32Array(numComps);
+  for (let i = 0; i < nVerts; i++) {
+    const c = vertComp[i];
+    const q = compBucket[c];
+    if (q === 4) continue;
+    const o = i * 3;
+    const dy = wPos[o + 1] - centers[q].y;
+    const dz = wPos[o + 2] - centers[q].z;
+    const r2 = dy * dy + dz * dz;
+    if (r2 > compMaxRadSq[c]) compMaxRadSq[c] = r2;
+  }
+
+  const maxAllowedRadSq = (wheelR * 1.07) * (wheelR * 1.07);
+  for (let c = 0; c < numComps; c++) {
+    if (compBucket[c] === 4) continue;
+    // Never reject the 4 primary tire islands themselves; reject any stray arch/trim piece extending past tire radius
+    if (
+      c !== bestTireComp[0] &&
+      c !== bestTireComp[1] &&
+      c !== bestTireComp[2] &&
+      c !== bestTireComp[3] &&
+      compMaxRadSq[c] > maxAllowedRadSq
+    ) {
+      compBucket[c] = 4;
+    }
+  }
+
+  // 5 output buckets: 0..3 = LF, RF, LR, RR wheels; 4 = completely intact car body!
+  const buckets = Array.from({ length: 5 }, () => ({
+    remap: new Int32Array(nVerts).fill(-1),
+    pos: [] as number[],
+    norm: [] as number[],
+    uv: [] as number[],
+    idx: [] as number[],
+    nextVert: 0,
+  }));
+
+  const hasUvs = nUvs >= nVerts;
+
+  const pushBucketVert = (bIdx: number, origIdx: number, ox: number, oy: number, oz: number): number => {
+    const b = buckets[bIdx];
+    const existing = b.remap[origIdx];
+    if (existing !== -1) return existing;
+    const o = origIdx * 3;
+    b.pos.push(wPos[o] - ox, wPos[o + 1] - oy, wPos[o + 2] - oz);
+    if (wNorm) {
+      b.norm.push(wNorm[o], wNorm[o + 1], wNorm[o + 2]);
+    }
+    if (hasUvs) {
+      b.uv.push(uvArr[origIdx * 2], uvArr[origIdx * 2 + 1]);
+    }
+    const ni = b.nextVert++;
+    b.remap[origIdx] = ni;
+    return ni;
+  };
+
+  for (let t = 0; t < triCount; t++) {
+    const i0 = nIdx > 0 ? idxArr[t * 3] : t * 3;
+    const i1 = nIdx > 0 ? idxArr[t * 3 + 1] : t * 3 + 1;
+    const i2 = nIdx > 0 ? idxArr[t * 3 + 2] : t * 3 + 2;
+
+    // Every triangle belongs 100% cleanly to its connected island's bucket!
+    const bIdx = compBucket[vertComp[i0]];
+    const ox = bIdx < 4 ? centers[bIdx].x : 0;
+    const oy = bIdx < 4 ? centers[bIdx].y : 0;
+    const oz = bIdx < 4 ? centers[bIdx].z : 0;
+
+    const n0 = pushBucketVert(bIdx, i0, ox, oy, oz);
+    const n1 = pushBucketVert(bIdx, i1, ox, oy, oz);
+    const n2 = pushBucketVert(bIdx, i2, ox, oy, oz);
+    if (flipWinding) {
+      buckets[bIdx].idx.push(n0, n2, n1);
+    } else {
+      buckets[bIdx].idx.push(n0, n1, n2);
+    }
+  }
+
+  // Verify all 4 wheels & body captured meaningful geometry before committing
+  if (
+    buckets[0].idx.length < 60 ||
+    buckets[1].idx.length < 60 ||
+    buckets[2].idx.length < 60 ||
+    buckets[3].idx.length < 60 ||
+    buckets[4].idx.length < 300
+  ) {
+    return [];
+  }
+
+  const buildBucketMesh = (b: (typeof buckets)[number]): pc.Mesh => {
+    const mesh = new pc.Mesh(device);
+    mesh.setPositions(b.pos);
+    if (b.norm.length === b.pos.length) {
+      mesh.setNormals(b.norm);
+    } else {
+      mesh.setNormals(pc.calculateNormals(b.pos, b.idx));
+    }
+    if (b.uv.length === (b.pos.length / 3) * 2) {
+      mesh.setUvs(0, b.uv);
+    }
+    mesh.setIndices(b.idx);
+    mesh.update(pc.PRIMITIVE_TRIANGLES);
+    return mesh;
+  };
+
+  // Hide the original monolithic mesh and mount the 100% intact wheel-free body mesh directly on wrapper
+  targetMi.visible = false;
+  const bodyEnt = new pc.Entity('Body_SeparatedMesh');
+  bodyEnt.addComponent('render', {
+    meshInstances: [new pc.MeshInstance(buildBucketMesh(buckets[4]), srcMat)],
+    castShadows: true,
+    receiveShadows: true,
+  });
+  wrapper.addChild(bodyEnt);
+
+  const rigs: WheelRig[] = [];
+  for (let i = 0; i < 4; i++) {
+    const c = centers[i];
+    const steerPivot = new pc.Entity(`Wheel_${c.key}_Steer`);
+    steerPivot.setLocalPosition(c.x, c.y, c.z);
+    wrapper.addChild(steerPivot);
+
+    const spinPivot = new pc.Entity(`Wheel_${c.key}_Spin`);
+    steerPivot.addChild(spinPivot);
+
+    const wheelEnt = new pc.Entity(`Wheel_${c.key}_Mesh`);
+    wheelEnt.addComponent('render', {
+      meshInstances: [new pc.MeshInstance(buildBucketMesh(buckets[i]), srcMat)],
+      castShadows: true,
+      receiveShadows: true,
+    });
+    spinPivot.addChild(wheelEnt);
+
+    rigs.push({
+      steerPivot,
+      spinPivot,
+      isFront: c.isFront,
+      radius: wheelR,
+    });
   }
 
   return rigs;
@@ -770,13 +1217,17 @@ export class PlayCanvasCarFleet {
       const sizeX = Math.max(rawBounds.halfExtents.x * 2, 0.001);
       const sizeZ = Math.max(rawBounds.halfExtents.z * 2, 0.001);
       const maxHoriz = Math.max(sizeX, sizeZ);
-      const targetLen = /damas/i.test(carName) ? 3.55 : TARGET_CAR_LENGTH;
+      const targetLen = /damas|matiz/i.test(carName) ? 3.55 : TARGET_CAR_LENGTH;
       const scale = targetLen / maxHoriz;
       orientGroup.setLocalScale(scale, scale, scale);
 
-      // Align long axis along -Z (forward). For X-aligned cars like Damas (front at -X), -90 deg sends -X -> -Z!
+      // Align long axis along -Z (forward).
+      // - X-aligned cars (like Damas with front at -X): -90 deg sends -X -> -Z
+      // - +Z-facing cars (like Matiz with front headlights at +Z): 180 deg sends +Z -> -Z
       if (sizeX > sizeZ * 1.12) {
         orientGroup.setLocalEulerAngles(0, -90, 0);
+      } else if (/matiz/i.test(carName)) {
+        orientGroup.setLocalEulerAngles(0, 180, 0);
       }
 
       const scaledBounds = computeVisibleBounds(orientGroup);
@@ -791,7 +1242,7 @@ export class PlayCanvasCarFleet {
     const height = finalBounds ? Math.max(1.15, Math.min(2.4, finalBounds.halfExtents.y * 2)) : 1.5;
     const length = finalBounds ? Math.max(2.8, Math.min(5.8, finalBounds.halfExtents.z * 2)) : 4.45;
 
-    // 2. REAL WHEEL EXTRACTION (Spin + Front Steering for Cobalt, Damas & all future GLBs!)
+    // 2. REAL WHEEL EXTRACTION (Spin + Front Steering for Cobalt, Damas, Matiz & all future GLBs!)
     wrapper.getWorldTransform();
     let wheels = extractGpuInstancedWheels(this.app.graphicsDevice, wrapper, renderComps);
     if (wheels.length < 4) {
@@ -807,6 +1258,16 @@ export class PlayCanvasCarFleet {
     if (wheels.length < 2) {
       const named = extractNamedWheelEntities(this.app.graphicsDevice, wrapper, renderComps);
       if (named.length > 0) wheels = named;
+    }
+    if (wheels.length < 4) {
+      const embedded = extractEmbeddedBodyWheels(
+        this.app.graphicsDevice,
+        wrapper,
+        renderComps,
+        width,
+        length
+      );
+      if (embedded.length === 4) wheels = embedded;
     }
 
     this.app.root.removeChild(wrapper);

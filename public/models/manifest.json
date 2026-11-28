@@ -1,7 +1,7 @@
 {
   "version": 4,
-  "generatedAt": "2026-11-28T14:28:41.515Z",
-  "count": 2,
+  "generatedAt": "2026-11-28T15:16:01.858Z",
+  "count": 3,
   "cars": [
     {
       "id": "car_cobalt_opt_1",
@@ -18,6 +18,14 @@
       "sizeBytes": 591756,
       "source": "models",
       "name": "Damas"
+    },
+    {
+      "id": "car_matiz_3",
+      "fileName": "matiz.glb",
+      "url": "./models/matiz.glb",
+      "sizeBytes": 789484,
+      "source": "models",
+      "name": "Matiz"
     }
   ],
   "character": {

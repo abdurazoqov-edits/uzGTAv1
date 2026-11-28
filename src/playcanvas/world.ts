@@ -202,9 +202,11 @@ function createGrassMaterial(device: pc.GraphicsDevice): pc.StandardMaterial {
   const m = new pc.StandardMaterial();
   m.diffuseMap = tex;
   m.diffuseMapTiling = new pc.Vec2(90, 90);
+  // Allow carved riverbanks & submerged riverbed to blend naturally from lush grass -> sandy bank -> dark river stones
+  m.diffuseVertexColor = true;
   m.useMetalness = true;
   m.metalness = 0.0;
-  m.gloss = 0.12;
+  m.gloss = 0.14;
   m.update();
   return m;
 }
@@ -233,48 +235,390 @@ function createPaverMaterial(device: pc.GraphicsDevice, tileX: number, tileY: nu
   return m;
 }
 
-function createAnimatedWaterMaterial(device: pc.GraphicsDevice, tileX: number, tileY: number): pc.StandardMaterial {
-  const tex = makeCanvasTexture(device, 512, 512, (ctx, s) => {
-    const grad = ctx.createLinearGradient(0, 0, s, s);
-    grad.addColorStop(0, '#0d5e82');
-    grad.addColorStop(0.5, '#1277a0');
-    grad.addColorStop(1, '#0b5678');
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, s, s);
+function createWaterNormalTexture(device: pc.GraphicsDevice): pc.Texture {
+  const s = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = s;
+  canvas.height = s;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    const img = ctx.createImageData(s, s);
+    const d = img.data;
+    const TWO_PI = Math.PI * 2;
+    for (let y = 0; y < s; y++) {
+      const ny = y / s;
+      for (let x = 0; x < s; x++) {
+        const nx = x / s;
+        // Seamless tileable multi-octave flowing river ripples
+        const dx =
+          Math.cos(nx * TWO_PI * 4 + ny * TWO_PI * 2) * 0.42 +
+          Math.cos(nx * TWO_PI * 9 - ny * TWO_PI * 5) * 0.28 +
+          Math.sin(nx * TWO_PI * 14 + ny * TWO_PI * 11) * 0.16;
+        const dy =
+          Math.sin(ny * TWO_PI * 6 + nx * TWO_PI * 3) * 0.45 +
+          Math.cos(ny * TWO_PI * 12 + nx * TWO_PI * 4) * 0.25 +
+          Math.sin(ny * TWO_PI * 19 - nx * TWO_PI * 8) * 0.14;
+        const len = Math.hypot(dx, dy, 1.35);
+        const idx = (y * s + x) * 4;
+        d[idx] = Math.round(((dx / len) * 0.5 + 0.5) * 255);
+        d[idx + 1] = Math.round(((dy / len) * 0.5 + 0.5) * 255);
+        d[idx + 2] = Math.round(((1.35 / len) * 0.5 + 0.5) * 255);
+        d[idx + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+  }
+  const tex = new pc.Texture(device, {
+    width: s,
+    height: s,
+    format: pc.PIXELFORMAT_RGBA8,
+    mipmaps: true,
+    minFilter: pc.FILTER_LINEAR_MIPMAP_LINEAR,
+    magFilter: pc.FILTER_LINEAR,
+    addressU: pc.ADDRESS_REPEAT,
+    addressV: pc.ADDRESS_REPEAT,
+    srgb: false,
+  });
+  tex.anisotropy = Math.min(8, device.maxAnisotropy || 4);
+  tex.setSource(canvas);
+  return tex;
+}
 
-    // Shimmering water caustics & gentle river current ripples
-    for (let i = 0; i < 160; i++) {
+function createAnimatedWaterMaterial(
+  device: pc.GraphicsDevice,
+  tileX: number,
+  tileY: number,
+  isRiverRibbon = false
+): pc.StandardMaterial {
+  const tex = makeCanvasTexture(device, 512, 512, (ctx, s) => {
+    if (isRiverRibbon) {
+      // Cross-river realistic depth profile: translucent aqua shallows near banks -> rich deep emerald-blue center!
+      const grad = ctx.createLinearGradient(0, 0, s, 0);
+      grad.addColorStop(0.0, '#1e8da3');
+      grad.addColorStop(0.16, '#0e6d8f');
+      grad.addColorStop(0.5, '#084e73');
+      grad.addColorStop(0.84, '#0e6d8f');
+      grad.addColorStop(1.0, '#1e8da3');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, s, s);
+    } else {
+      const grad = ctx.createLinearGradient(0, 0, s, s);
+      grad.addColorStop(0, '#094e72');
+      grad.addColorStop(0.5, '#0e6d92');
+      grad.addColorStop(1, '#084768');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, s, s);
+    }
+
+    // Elongated downstream current streaks & sparkling sunlight caustics
+    for (let i = 0; i < 210; i++) {
       const x = Math.abs((Math.sin(i * 37.1) * 18371.7) % 1) * s;
       const y = Math.abs((Math.cos(i * 91.3) * 29481.3) % 1) * s;
-      const rw = 26 + (i % 48);
-      const rh = 4 + (i % 6);
-      ctx.fillStyle = i % 3 === 0 ? 'rgba(185, 240, 255, 0.22)' : 'rgba(110, 215, 245, 0.16)';
+      const rw = isRiverRibbon ? 3 + (i % 7) : 22 + (i % 44);
+      const rh = isRiverRibbon ? 28 + (i % 68) : 5 + (i % 8);
+      ctx.fillStyle =
+        i % 4 === 0
+          ? 'rgba(215, 248, 255, 0.28)'
+          : i % 2 === 0
+            ? 'rgba(135, 224, 248, 0.18)'
+            : 'rgba(6, 52, 78, 0.22)';
       ctx.beginPath();
-      ctx.ellipse(x, y, rw, rh, 0.15, 0, Math.PI * 2);
+      ctx.ellipse(x, y, rw, rh, 0, 0, Math.PI * 2);
       ctx.fill();
     }
-    for (let i = 0; i < 65; i++) {
-      const x = Math.abs((Math.sin(i * 73.7) * 41231.1) % 1) * s;
-      const y = Math.abs((Math.cos(i * 19.7) * 15912.9) % 1) * s;
-      ctx.strokeStyle = 'rgba(220, 250, 255, 0.18)';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.arc(x, y, 10 + (i % 18), 0, Math.PI * 1.4);
-      ctx.stroke();
+
+    // Subtle white shoreline froth strips along river edges
+    if (isRiverRibbon) {
+      for (let i = 0; i < 42; i++) {
+        const y = (i / 42) * s;
+        ctx.fillStyle = 'rgba(235, 252, 255, 0.26)';
+        ctx.fillRect(8 + (i % 7) * 2, y, 5, 16 + (i % 12));
+        ctx.fillRect(s - 18 - (i % 7) * 2, (y + 19) % s, 5, 16 + (i % 12));
+      }
     }
   });
+
+  const normalTex = createWaterNormalTexture(device);
 
   const m = new pc.StandardMaterial();
   m.diffuseMap = tex;
   m.diffuseMapTiling = new pc.Vec2(tileX, tileY);
-  m.diffuse.set(0.88, 0.96, 1.0);
-  m.emissive.set(0.04, 0.16, 0.24);
-  m.emissiveIntensity = 0.35;
+  m.normalMap = normalTex;
+  m.normalMapTiling = new pc.Vec2(isRiverRibbon ? 3.5 : tileX * 1.4, isRiverRibbon ? 2.6 : tileY * 1.4);
+  m.bumpiness = 0.72;
+  m.diffuse.set(0.92, 0.98, 1.0);
+  m.emissive.set(0.05, 0.22, 0.34);
+  m.emissiveIntensity = 0.36;
   m.useMetalness = true;
-  m.metalness = 0.22;
-  m.gloss = 0.94;
+  m.metalness = 0.16;
+  m.gloss = 0.96;
+  // Semi-transparent glossy water so the deep -2.85m riverbed shows subtly beneath while flowing water gleams clearly!
+  m.opacity = 0.86;
+  m.blendType = pc.BLEND_NORMAL;
+  m.depthWrite = false;
+  m.cull = pc.CULLFACE_NONE;
   m.update();
   return m;
+}
+
+// ============================================================================
+// Mountain-to-Mountain Deep Recessed River System (1100m+ — Zero Visible Ends!)
+// Flows continuously from behind NW mountains -> beside Registon -> right UNDER
+// Stevens Creek Bridge (35, -122) -> past Bay View -> behind East mountains!
+// ============================================================================
+interface RiverSamplePoint {
+  x: number;
+  z: number;
+  halfW: number;
+  distAlong: number;
+}
+
+const RAW_RIVER_CONTROL_POINTS: Array<{ x: number; z: number; halfW: number }> = [
+  { x: -165, z: -575, halfW: 20 }, // Far behind NW outer mountains (completely hidden!)
+  { x: -130, z: -435, halfW: 19 }, // Flowing through NW mountain pass
+  { x: -96, z: -315, halfW: 17 },  // Emerging from mountain canyon
+  { x: -72, z: -228, halfW: 15.5 },// Scenic valley between Registon & Shoreline Amphitheatre
+  { x: -58, z: -166, halfW: 14.5 },// Natural bend east of Registon
+  { x: -24, z: -136, halfW: 14 },  // Approaching Stevens Creek Bridge from west
+  { x: 35, z: -122, halfW: 14 },   // DEAD-CENTER UNDERNEATH STEVENS CREEK BRIDGE!
+  { x: 106, z: -140, halfW: 14.5 },// Passing smoothly north of North Creek Innovation
+  { x: 186, z: -145, halfW: 17 },  // Connecting near Bay View Waterfront
+  { x: 272, z: -130, halfW: 19 },  // Entering East mountain valley
+  { x: 398, z: -102, halfW: 21 },  // Between East mountain tiers
+  { x: 575, z: -60, halfW: 23 },   // Far behind East outer mountains (completely hidden!)
+];
+
+function buildSmoothRiverPolyline(stepsPerSeg = 14): RiverSamplePoint[] {
+  const pts = RAW_RIVER_CONTROL_POINTS;
+  const n = pts.length;
+  const out: RiverSamplePoint[] = [];
+  let accumDist = 0;
+
+  for (let i = 0; i < n - 1; i++) {
+    const p0 = pts[Math.max(0, i - 1)];
+    const p1 = pts[i];
+    const p2 = pts[i + 1];
+    const p3 = pts[Math.min(n - 1, i + 2)];
+    const endS = i === n - 2 ? stepsPerSeg : stepsPerSeg - 1;
+
+    for (let s = 0; s <= endS; s++) {
+      const t = s / stepsPerSeg;
+      const t2 = t * t;
+      const t3 = t2 * t;
+      const catmull = (a: number, b: number, c: number, d: number) =>
+        0.5 *
+        (2 * b +
+          (-a + c) * t +
+          (2 * a - 5 * b + 4 * c - d) * t2 +
+          (-a + 3 * b - 3 * c + d) * t3);
+      const x = catmull(p0.x, p1.x, p2.x, p3.x);
+      const z = catmull(p0.z, p1.z, p2.z, p3.z);
+      const halfW = p1.halfW + (p2.halfW - p1.halfW) * t;
+      if (out.length > 0) {
+        const prev = out[out.length - 1];
+        accumDist += Math.hypot(x - prev.x, z - prev.z);
+      }
+      out.push({ x, z, halfW, distAlong: accumDist });
+    }
+  }
+  return out;
+}
+
+const SMOOTH_RIVER_SPINE = buildSmoothRiverPolyline(14);
+const WATER_SURFACE_Y = -0.52;
+const RIVER_MAX_DEPTH = 2.85;
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * Computes exact signed distance to the mountain-to-mountain river AND Bay View Lake,
+ * plus the carved riverbed ground height `y` (down to -2.85m deep under water!).
+ */
+function sampleWaterBasin(x: number, z: number): { distToWaterEdge: number; groundY: number; bankFactor: number; bedFactor: number } {
+  let minEdgeDist = Infinity;
+  let bestNorm = 99;
+
+  // 1. Continuous mountain-to-mountain river spine
+  for (let i = 0; i < SMOOTH_RIVER_SPINE.length - 1; i++) {
+    const a = SMOOTH_RIVER_SPINE[i];
+    const b = SMOOTH_RIVER_SPINE[i + 1];
+    const dx = b.x - a.x;
+    const dz = b.z - a.z;
+    const lenSq = dx * dx + dz * dz;
+    const t = lenSq > 1e-4 ? Math.max(0, Math.min(1, ((x - a.x) * dx + (z - a.z) * dz) / lenSq)) : 0;
+    const px = a.x + dx * t;
+    const pz = a.z + dz * t;
+    const hw = a.halfW + (b.halfW - a.halfW) * t;
+    const dCenter = Math.hypot(x - px, z - pz);
+    const edgeDist = dCenter - hw;
+    if (edgeDist < minEdgeDist) {
+      minEdgeDist = edgeDist;
+      bestNorm = dCenter / Math.max(1, hw);
+    }
+  }
+
+  // 2. Bay View Waterfront Lake basin (center 212, 14 — smoothly opens north toward the river!)
+  const lx = (x - 212) / 42;
+  const lz = (z - 12) / 96;
+  const lakeEll = Math.hypot(lx, lz);
+  const lakeEdgeDist = (lakeEll - 1.0) * 44;
+  if (lakeEdgeDist < minEdgeDist) {
+    minEdgeDist = lakeEdgeDist;
+    bestNorm = lakeEll;
+  }
+
+  // Smoothly connect Bay View Lake north outlet (206, -80) into the river around (198, -142)
+  const cx1 = 204, cz1 = -62, cx2 = 198, cz2 = -142;
+  const cdx = cx2 - cx1, cdz = cz2 - cz1;
+  const ct = Math.max(0, Math.min(1, ((x - cx1) * cdx + (z - cz1) * cdz) / (cdx * cdx + cdz * cdz)));
+  const cDist = Math.hypot(x - (cx1 + cdx * ct), z - (cz1 + cdz * ct));
+  const connEdge = cDist - 16.5;
+  if (connEdge < minEdgeDist) {
+    minEdgeDist = connEdge;
+    bestNorm = cDist / 16.5;
+  }
+
+  // Outside riverbanks: flat campus grass lawn at y = -0.04
+  const bankWidth = 8.5;
+  if (minEdgeDist >= bankWidth) {
+    return { distToWaterEdge: minEdgeDist, groundY: -0.04, bankFactor: 0, bedFactor: 0 };
+  }
+
+  // Natural sloping riverbank descending smoothly from grass rim (-0.04m) down into deep riverbed (-2.85m)!
+  const bankDrop = 1.0 - smoothstep(-1.5, bankWidth, minEdgeDist); // 0 on grass -> 1 inside water edge
+  const deepCenter = 1.0 - smoothstep(0.18, 1.02, bestNorm);       // 0 at waterline -> 1 in deep channel middle
+  const depth = bankDrop * 0.78 + deepCenter * (RIVER_MAX_DEPTH - 0.78);
+  const groundY = -0.04 - depth;
+  const bedFactor = smoothstep(0.42, 1.65, depth);
+  return { distToWaterEdge: minEdgeDist, groundY, bankFactor: bankDrop, bedFactor };
+}
+
+/**
+ * Builds the 1240m x 1240m campus lawn terrain with a physically carved 2.85m-deep
+ * river channel & Bay View Lake basin and natural grass -> sandy bank -> dark stone vertex colors!
+ */
+function buildCarvedRiverTerrainMesh(device: pc.GraphicsDevice): pc.Mesh {
+  const segs = 210;
+  const size = 1240;
+  const half = size * 0.5;
+  const vertsPerRow = segs + 1;
+
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const colors: number[] = [];
+  const indices: number[] = [];
+
+  for (let iz = 0; iz <= segs; iz++) {
+    const vz = iz / segs;
+    const z = -half + vz * size;
+    for (let ix = 0; ix <= segs; ix++) {
+      const vx = ix / segs;
+      const x = -half + vx * size;
+      const sample = sampleWaterBasin(x, z);
+
+      positions.push(x, sample.groundY, z);
+      uvs.push(vx, vz);
+
+      // Blend lush lawn (white) -> warm sandy riverbank -> dark wet underwater stones
+      let r = 1.0, g = 1.0, b = 1.0;
+      if (sample.bankFactor > 0.001) {
+        const bf = sample.bankFactor;
+        const sandR = 1.12, sandG = 0.94, sandB = 0.70;
+        r = r + (sandR - r) * bf;
+        g = g + (sandG - g) * bf;
+        b = b + (sandB - b) * bf;
+      }
+      if (sample.bedFactor > 0.001) {
+        const df = sample.bedFactor;
+        const bedR = 0.24, bedG = 0.36, bedB = 0.36;
+        r = r + (bedR - r) * df;
+        g = g + (bedG - g) * df;
+        b = b + (bedB - b) * df;
+      }
+      colors.push(r, g, b, 1.0);
+    }
+  }
+
+  for (let iz = 0; iz < segs; iz++) {
+    for (let ix = 0; ix < segs; ix++) {
+      const a = iz * vertsPerRow + ix;
+      const b = a + 1;
+      const c = a + vertsPerRow;
+      const d = c + 1;
+      indices.push(a, c, b, b, c, d);
+    }
+  }
+
+  const mesh = new pc.Mesh(device);
+  mesh.setPositions(positions);
+  mesh.setNormals(pc.calculateNormals(positions, indices));
+  mesh.setUvs(0, uvs);
+  mesh.setColors(colors);
+  mesh.setIndices(indices);
+  mesh.update(pc.PRIMITIVE_TRIANGLES);
+  return mesh;
+}
+
+/**
+ * Builds ONE continuous, curved 1100m+ mountain-to-mountain flowing water ribbon
+ * whose V coordinate follows the downstream river current seamlessly around every bend!
+ */
+function buildFlowingRiverWaterMesh(device: pc.GraphicsDevice): pc.Mesh {
+  const spine = SMOOTH_RIVER_SPINE;
+  const cols = 8;
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+
+  for (let i = 0; i < spine.length; i++) {
+    const curr = spine[i];
+    const prev = spine[Math.max(0, i - 1)];
+    const next = spine[Math.min(spine.length - 1, i + 1)];
+    let tx = next.x - prev.x;
+    let tz = next.z - prev.z;
+    const tl = Math.hypot(tx, tz) || 1;
+    tx /= tl;
+    tz /= tl;
+    // Perpendicular right vector across the river
+    const rx = -tz;
+    const rz = tx;
+
+    // Water plane extends slightly wider than waterline so edges tuck seamlessly into the sloping banks!
+    const ribbonHalfW = curr.halfW + 3.2;
+    const vCoord = curr.distAlong / 22.0;
+
+    for (let c = 0; c <= cols; c++) {
+      const u = c / cols;
+      const lateral = (u * 2 - 1) * ribbonHalfW;
+      positions.push(curr.x + rx * lateral, WATER_SURFACE_Y, curr.z + rz * lateral);
+      normals.push(0, 1, 0);
+      uvs.push(u, vCoord);
+    }
+  }
+
+  const rowStride = cols + 1;
+  for (let i = 0; i < spine.length - 1; i++) {
+    for (let c = 0; c < cols; c++) {
+      const a = i * rowStride + c;
+      const b = a + 1;
+      const d = a + rowStride;
+      const e = d + 1;
+      // Counter-clockwise upward-facing (+Y) winding: (b - a) x (d - a) = (+r) x (+t) = +Y!
+      indices.push(a, b, d, b, e, d);
+    }
+  }
+
+  const mesh = new pc.Mesh(device);
+  mesh.setPositions(positions);
+  mesh.setNormals(normals);
+  mesh.setUvs(0, uvs);
+  mesh.setIndices(indices);
+  mesh.update(pc.PRIMITIVE_TRIANGLES);
+  return mesh;
 }
 
 // ============================================================================
@@ -1091,14 +1435,12 @@ export function buildPlayCanvasOpenWorld(app: pc.Application, isMobile: boolean)
   // Colossal 1:1 Monumental Registon Square right in front of the NW Santa Cruz mountains!
   const REGISTON_CENTER = { x: -178, z: -176 };
 
-  // 1. Expansive Campus Lawn Terrain Plane
+  // 1. Sculpted Campus Lawn Terrain with Physically Carved Deep River Channel & Lake Basin!
   const grassMat = createGrassMaterial(device);
+  const terrainMesh = buildCarvedRiverTerrainMesh(device);
   const ground = new pc.Entity('CampusGrassTerrain');
-  ground.setLocalPosition(0, -0.04, 0);
-  ground.setLocalScale(1200, 1, 1200);
   ground.addComponent('render', {
-    type: 'plane',
-    material: grassMat,
+    meshInstances: [new pc.MeshInstance(terrainMesh, grassMat)],
     castShadows: false,
     receiveShadows: true,
   });
@@ -1214,16 +1556,28 @@ export function buildPlayCanvasOpenWorld(app: pc.Application, isMobile: boolean)
   root.addChild(plazaFlatSurface);
 
   // ============================================================================
-  // ANIMATED SHIMMERING WATER: Bay View Lake + Stevens Creek River UNDER THE BRIDGE!
+  // REALISTIC DEEP FLOWING WATER: 1100m Mountain-to-Mountain River + Bay View Lake!
+  // River sits recessed at y = -0.52m above the -2.85m carved riverbed, flowing
+  // continuously from behind NW mountains -> under Stevens Creek Bridge -> behind East mountains!
   // ============================================================================
-  const lakeWaterMat = createAnimatedWaterMaterial(device, 6, 11);
-  const riverWaterMat = createAnimatedWaterMaterial(device, 2.5, 10);
+  const lakeWaterMat = createAnimatedWaterMaterial(device, 6, 12, false);
+  const riverWaterMat = createAnimatedWaterMaterial(device, 1.0, 1.0, true);
   animatedWaters.push(lakeWaterMat, riverWaterMat);
 
-  // 1. Bay View Waterfront Lake
+  // 1. Continuous Mountain-to-Mountain Flowing River Ribbon (ZERO visible start or end!)
+  const riverMesh = buildFlowingRiverWaterMesh(device);
+  const mountainRiver = new pc.Entity('StevensCreek_MountainToMountain_River');
+  mountainRiver.addComponent('render', {
+    meshInstances: [new pc.MeshInstance(riverMesh, riverWaterMat)],
+    castShadows: false,
+    receiveShadows: true,
+  });
+  root.addChild(mountainRiver);
+
+  // 2. Deep Recessed Bay View Waterfront Lake & Connecting North Channel
   const bayPond = new pc.Entity('BayView_RetentionBasin');
-  bayPond.setLocalPosition(198, -0.015, 14);
-  bayPond.setLocalScale(78, 1, 166);
+  bayPond.setLocalPosition(212, WATER_SURFACE_Y - 0.01, 12);
+  bayPond.setLocalScale(92, 1, 200);
   bayPond.addComponent('render', {
     type: 'plane',
     material: lakeWaterMat,
@@ -1232,44 +1586,17 @@ export function buildPlayCanvasOpenWorld(app: pc.Application, isMobile: boolean)
   });
   root.addChild(bayPond);
 
-  // 2. Flowing Stevens Creek River passing directly UNDERNEATH Stevens Creek Bridge (35, -122)!
-  // Bridge spans (52,-86) -> (18,-158), so river flows cleanly perpendicular across (35,-122)!
-  const addRiverChannel = (name: string, x1: number, z1: number, x2: number, z2: number, width: number) => {
-    const dx = x2 - x1;
-    const dz = z2 - z1;
-    const len = Math.hypot(dx, dz);
-    const cx = (x1 + x2) * 0.5;
-    const cz = (z1 + z2) * 0.5;
-    const yawDeg = (Math.atan2(dx, dz) * 180) / Math.PI;
-    const ent = new pc.Entity(name);
-    ent.setLocalPosition(cx, -0.012, cz);
-    ent.setLocalEulerAngles(0, yawDeg, 0);
-    ent.setLocalScale(width, 1, len);
-    ent.addComponent('render', {
-      type: 'plane',
-      material: riverWaterMat,
-      castShadows: false,
-      receiveShadows: true,
-    });
-    root.addChild(ent);
-  };
-
-  // River runs from Bay View Lake -> North-East Reach -> Right under Stevens Creek Bridge -> West Creek Pool!
-  addRiverChannel('StevensCreek_EastReach', 196, -68, 134, -148, 22);
-  addRiverChannel('StevensCreek_BridgeReach', 138, -148, -28, -104, 24); // Passes directly underneath (35, -122)!
-  addRiverChannel('StevensCreek_WestPool', -24, -104, -56, -158, 26);
-
-  // Scenic Shoreline Lagoon near the West Creek outlet
-  const creekLagoon = new pc.Entity('Shoreline_Creek_Lagoon');
-  creekLagoon.setLocalPosition(-42, -0.015, -152);
-  creekLagoon.setLocalScale(46, 0.02, 34);
-  creekLagoon.addComponent('render', {
-    type: 'cylinder',
+  const bayConnector = new pc.Entity('BayView_River_Connector');
+  bayConnector.setLocalPosition(201, WATER_SURFACE_Y - 0.01, -104);
+  bayConnector.setLocalEulerAngles(0, 4, 0);
+  bayConnector.setLocalScale(42, 1, 92);
+  bayConnector.addComponent('render', {
+    type: 'plane',
     material: lakeWaterMat,
     castShadows: false,
     receiveShadows: true,
   });
-  root.addChild(creekLagoon);
+  root.addChild(bayConnector);
 
   // Forecourt & Landmark Plaza Surfaces
   const forecourt = new pc.Entity('Gradient_Visitor_Forecourt');
@@ -2112,9 +2439,7 @@ export function buildPlayCanvasOpenWorld(app: pc.Application, isMobile: boolean)
   }
 
   function getTerrainHeight(x: number, z: number): number {
-    let h = 0.04;
-
-    // Stevens Creek Arched Bridge deck spanning over the flowing river!
+    // 1. Check Stevens Creek Arched Bridge deck first — stays cleanly high above the deep river!
     const bx1 = 52;
     const bz1 = -86;
     const bx2 = 18;
@@ -2126,10 +2451,14 @@ export function buildPlayCanvasOpenWorld(app: pc.Application, isMobile: boolean)
     if (bt >= 0 && bt <= 1) {
       const px = bx1 + bdx * bt;
       const pz = bz1 + bdz * bt;
-      if (Math.hypot(x - px, z - pz) < 4.8) {
-        h = Math.max(h, 0.04 + Math.sin(bt * Math.PI) * 1.45);
+      if (Math.hypot(x - px, z - pz) < 5.2) {
+        return 0.04 + Math.sin(bt * Math.PI) * 1.45;
       }
     }
+
+    // 2. Physically follow the sculpted riverbank slope & recessed riverbed when wading/driving into water!
+    const basin = sampleWaterBasin(x, z);
+    let h = basin.distToWaterEdge < 8.5 ? Math.max(-1.45, basin.groundY + 0.08) : 0.04;
 
     for (let i = 0; i < ramps.length; i++) {
       const r = ramps[i];
@@ -2153,22 +2482,9 @@ export function buildPlayCanvasOpenWorld(app: pc.Application, isMobile: boolean)
     return h;
   }
 
-  /** Spatial 0..1 proximity to Bay View Lake or Stevens Creek River for authentic water audio */
+  /** Spatial 0..1 proximity to the entire Mountain-to-Mountain River & Bay View Lake for authentic water audio */
   function getWaterProximity(x: number, z: number): number {
-    // Distance to Bay View Lake box [159..237, -69..97]
-    const dxBay = Math.max(159 - x, 0, x - 237);
-    const dzBay = Math.max(-69 - z, 0, z - 97);
-    const dBay = Math.hypot(dxBay, dzBay);
-
-    // Distance to Stevens Creek River bridge segment (-28,-104) -> (138,-148)
-    const sx = 138 - -28;
-    const sz = -148 - -104;
-    const t = Math.max(0, Math.min(1, ((x - -28) * sx + (z - -104) * sz) / (sx * sx + sz * sz)));
-    const rx = -28 + sx * t;
-    const rz = -104 + sz * t;
-    const dRiver = Math.max(0, Math.hypot(x - rx, z - rz) - 12);
-
-    const dMin = Math.min(dBay, dRiver);
+    const dMin = Math.max(0, sampleWaterBasin(x, z).distToWaterEdge);
     return Math.max(0, Math.min(1, 1 - dMin / 58));
   }
 
@@ -2197,13 +2513,20 @@ export function buildPlayCanvasOpenWorld(app: pc.Application, isMobile: boolean)
       pinwheelRotors[i].rotateLocal(0, 0, dt * (58 + i * 14));
     }
 
-    // Gently scroll shimmering water ripples along the river & lake!
+    // Realistic dual-layer downstream river flow & normal-map ripple animation!
     for (let i = 0; i < animatedWaters.length; i++) {
       const wm = animatedWaters[i];
+      const isRiver = i === 1;
       wm.diffuseMapOffset.set(
-        (elapsedSec * (i === 0 ? 0.014 : 0.032)) % 1,
-        (elapsedSec * (i === 0 ? 0.018 : 0.095)) % 1
+        isRiver ? (Math.sin(elapsedSec * 0.35) * 0.015) : (elapsedSec * 0.012) % 1,
+        (elapsedSec * (isRiver ? -0.24 : 0.018)) % 1
       );
+      if (wm.normalMap) {
+        wm.normalMapOffset.set(
+          (elapsedSec * (isRiver ? 0.042 : -0.016)) % 1,
+          (elapsedSec * (isRiver ? -0.36 : 0.028)) % 1
+        );
+      }
       wm.update();
     }
 

@@ -80,6 +80,22 @@ export async function syncModelsManifest() {
     }
   }
 
+  // Also sync any .lottie startup animations from /models/ -> /public/models/ (and /public/loading.lottie)
+  try {
+    const entries = await fs.readdir(SOURCE_MODELS_DIR, { withFileTypes: true });
+    for (const e of entries) {
+      if (!e.isFile() || !/\.lottie$/i.test(e.name)) continue;
+      const srcPath = path.join(SOURCE_MODELS_DIR, e.name);
+      const destPublicModels = path.join(PUBLIC_MODELS_DIR, e.name);
+      await fs.copyFile(srcPath, destPublicModels);
+      if (/^loading\.lottie$/i.test(e.name)) {
+        await fs.copyFile(srcPath, path.join(ROOT_DIR, 'public', 'loading.lottie'));
+      }
+    }
+  } catch {
+    // Ignore optional .lottie sync errors
+  }
+
   // Also include any .glb placed directly inside /public/models/
   const publicGlbs = await listGlbFiles(PUBLIC_MODELS_DIR);
   const allFileNames = Array.from(new Set([...rootGlbs, ...publicGlbs])).sort((a, b) =>
